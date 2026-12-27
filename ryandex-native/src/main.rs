@@ -724,19 +724,28 @@ impl NativeApp {
             None
         };
         let tx = self.tx.clone();
-        thread::spawn(move || match client.wave_tracks_for_station(&station_id, last_id.as_deref()) {
-            Ok(batch) => {
-                if !append && !batch.batch_id.is_empty() {
-                    client.wave_feedback(&station_id, "radioStarted", &batch.batch_id, None, 0.0);
+        thread::spawn(move || {
+            let (real_station, diversity) = stations::resolve_wave_mode(&station_id);
+            let real_station = real_station.to_string();
+            if !append {
+                if let Some(div) = diversity {
+                    let _ = client.set_wave_settings("all", div, "any");
                 }
-                let _ = tx.send(WorkerEvent::WaveLoaded {
-                    batch,
-                    append,
-                    autoplay,
-                });
             }
-            Err(e) => {
-                let _ = tx.send(WorkerEvent::StatusError(format!("Моя волна: {e}")));
+            match client.wave_tracks_for_station(&real_station, last_id.as_deref()) {
+                Ok(batch) => {
+                    if !append && !batch.batch_id.is_empty() {
+                        client.wave_feedback(&real_station, "radioStarted", &batch.batch_id, None, 0.0);
+                    }
+                    let _ = tx.send(WorkerEvent::WaveLoaded {
+                        batch,
+                        append,
+                        autoplay,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(WorkerEvent::StatusError(format!("Моя волна: {e}")));
+                }
             }
         });
     }
@@ -894,7 +903,8 @@ impl NativeApp {
         let track_owned = track.cloned();
         let ev = event_type.to_string();
         thread::spawn(move || {
-            client.wave_feedback(&station_id, &ev, &batch_id, track_owned.as_ref(), played_sec);
+            let (real_station, _) = stations::resolve_wave_mode(&station_id);
+            client.wave_feedback(real_station, &ev, &batch_id, track_owned.as_ref(), played_sec);
         });
     }
 

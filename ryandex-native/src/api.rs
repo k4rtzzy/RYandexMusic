@@ -730,7 +730,6 @@ impl YandexMusicClient {
     }
 
     /// Updates "Моя волна" tuning (`moodEnergy`, `diversity`, `language`).
-    #[allow(dead_code)]
     pub fn set_wave_settings(
         &self,
         mood_energy: &str,

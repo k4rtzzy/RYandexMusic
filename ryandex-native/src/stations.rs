@@ -200,11 +200,24 @@ pub fn infer_cluster(title: &str, artist: &str, album: &str) -> &'static str {
     }
 }
 
+/// Maps virtual My Wave mode IDs (`wave:favorite`, `wave:discover`, `wave:popular`)
+/// to the real Rotor station (`user:onyourwave`) and optional `settings2` diversity value.
+pub fn resolve_wave_mode(station_id: &str) -> (&str, Option<&'static str>) {
+    match station_id {
+        "wave:favorite" => ("user:onyourwave", Some("favorite")),
+        "wave:discover" => ("user:onyourwave", Some("discover")),
+        "wave:popular" => ("user:onyourwave", Some("popular")),
+        "user:onyourwave" => ("user:onyourwave", Some("default")),
+        other => (other, None),
+    }
+}
+
 /// Builds a deduplicated, context-ranked list of 100+ station chips for "Моя волна":
-/// 1. Reset chip ("Моя волна") if a non-default station is active
-/// 2. Personalized stations from Yandex `/rotor/stations/dashboard`
-/// 3. Curated presets matching the current track's style cluster
-/// 4. Remaining curated presets (always keeping total ~100+)
+/// 1. Reset chip ("Моя волна") if a non-default station/mode is active
+/// 2. Official My Wave diversity modes ("Любимое", "Незнакомое", "Популярное")
+/// 3. Personalized stations from Yandex `/rotor/stations/dashboard`
+/// 4. Curated presets matching the current track's style cluster
+/// 5. Remaining curated presets (always keeping total ~100+)
 pub fn build_ranked_station_list(
     active_station_id: &str,
     dashboard_stations: &[WaveStation],
@@ -213,7 +226,7 @@ pub fn build_ranked_station_list(
     track_album: &str,
 ) -> Vec<(String, String, Color32)> {
     let mut seen = std::collections::HashSet::new();
-    let mut out = Vec::with_capacity(PRESET_STATIONS.len() + dashboard_stations.len() + 1);
+    let mut out = Vec::with_capacity(PRESET_STATIONS.len() + dashboard_stations.len() + 5);
 
     if active_station_id != "user:onyourwave" {
         seen.insert("user:onyourwave".to_string());
@@ -222,6 +235,17 @@ pub fn build_ranked_station_list(
             "Моя волна".to_string(),
             Color32::from_rgb(0xFF, 0xCC, 0x00),
         ));
+    }
+
+    // Core My Wave character modes (settings2 diversity) always pinned up front
+    for (sid, name, col) in [
+        ("wave:favorite", "Любимое", Color32::from_rgb(0xEC, 0x48, 0x99)),
+        ("wave:discover", "Незнакомое", Color32::from_rgb(0x2D, 0xD4, 0xBF)),
+        ("wave:popular", "Популярное", Color32::from_rgb(0xF5, 0x9E, 0x0B)),
+    ] {
+        if seen.insert(sid.to_string()) {
+            out.push((sid.to_string(), name.to_string(), col));
+        }
     }
 
     for st in dashboard_stations {
@@ -298,9 +322,20 @@ mod tests {
     }
 
     #[test]
+    fn resolves_wave_diversity_modes() {
+        assert_eq!(resolve_wave_mode("wave:favorite"), ("user:onyourwave", Some("favorite")));
+        assert_eq!(resolve_wave_mode("wave:discover"), ("user:onyourwave", Some("discover")));
+        assert_eq!(resolve_wave_mode("wave:popular"), ("user:onyourwave", Some("popular")));
+        assert_eq!(resolve_wave_mode("user:onyourwave"), ("user:onyourwave", Some("default")));
+        assert_eq!(resolve_wave_mode("genre:phonk"), ("genre:phonk", None));
+    }
+
+    #[test]
     fn builds_ranked_list_without_duplicates() {
         let list = build_ranked_station_list("user:onyourwave", &[], "Phonk Drift", "Kordhell", "");
         assert!(list.len() >= 100);
+        assert_eq!(list[0].0, "wave:favorite");
+        assert_eq!(list[0].1, "Любимое");
         let mut set = std::collections::HashSet::new();
         for (sid, _, _) in &list {
             assert!(set.insert(sid.clone()), "duplicate station id: {sid}");

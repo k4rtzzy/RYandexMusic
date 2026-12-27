@@ -1,6 +1,6 @@
 [package]
 name = "ryandex-native"
-version = "0.5.2"
+version = "0.5.3"
 edition = "2021"
 description = "True native Rust desktop client for Yandex Music (no browser, no WebView2, no Electron)"
 license = "MIT"
