@@ -135,6 +135,20 @@ pub struct WaveBatch {
 }
 
 #[derive(Debug, Clone)]
+pub struct WaveStation {
+    pub id_type: String,
+    pub tag: String,
+    pub name: String,
+    pub color_hex: Option<String>,
+}
+
+impl WaveStation {
+    pub fn station_id(&self) -> String {
+        format!("{}:{}", self.id_type, self.tag)
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct PlaylistSummary {
     pub kind: u64,
     pub title: String,
@@ -393,14 +407,14 @@ impl YandexMusicClient {
         Ok(results.iter().filter_map(parse_track).collect())
     }
 
-    pub fn liked_tracks(&self, uid: u64) -> Result<Vec<TrackItem>, String> {
+    /// Loads all liked track IDs for the user without fetching full track metadata.
+    pub fn liked_track_ids(&self, uid: u64) -> Result<Vec<String>, String> {
         let body = self.get_json(&format!("/users/{uid}/likes/tracks"))?;
         let ids: Vec<String> = body
             .pointer("/result/library/tracks")
             .and_then(Value::as_array)
             .map(|arr| {
                 arr.iter()
-                    .take(150)
                     .filter_map(|item| {
                         item.get("id").and_then(|v| {
                             v.as_str()
@@ -411,7 +425,11 @@ impl YandexMusicClient {
                     .collect()
             })
             .unwrap_or_default();
+        Ok(ids)
+    }
 
+    pub fn liked_tracks(&self, uid: u64) -> Result<Vec<TrackItem>, String> {
+        let ids = self.liked_track_ids(uid)?;
         if ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -420,25 +438,26 @@ impl YandexMusicClient {
 
     pub fn fetch_tracks_by_ids(&self, ids: &[String]) -> Result<Vec<TrackItem>, String> {
         let url = format!("{API_BASE}/tracks");
-        let resp = self
-            .http
-            .post(&url)
-            .form(&[("track-ids", ids.join(","))])
-            .send()
-            .map_err(|e| format!("Ошибка загрузки треков: {e}"))?;
-        let status = resp.status();
-        let body: Value = resp
-            .json()
-            .map_err(|e| format!("Ошибка JSON ({status}): {e}"))?;
-        if !status.is_success() {
-            return Err(format!("HTTP {status} при загрузке треков"));
+        let mut all_tracks = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(200) {
+            let resp = self
+                .http
+                .post(&url)
+                .form(&[("track-ids", chunk.join(","))])
+                .send()
+                .map_err(|e| format!("Ошибка загрузки треков: {e}"))?;
+            let status = resp.status();
+            let body: Value = resp
+                .json()
+                .map_err(|e| format!("Ошибка JSON ({status}): {e}"))?;
+            if !status.is_success() {
+                return Err(format!("HTTP {status} при загрузке треков"));
+            }
+            if let Some(arr) = body.get("result").and_then(Value::as_array) {
+                all_tracks.extend(arr.iter().filter_map(parse_track));
+            }
         }
-        let arr = body
-            .get("result")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        Ok(arr.iter().filter_map(parse_track).collect())
+        Ok(all_tracks)
     }
 
     pub fn user_playlists(&self, uid: u64) -> Result<Vec<PlaylistSummary>, String> {
@@ -635,12 +654,28 @@ impl YandexMusicClient {
         Ok(bytes.to_vec())
     }
 
+    /// Loads personalized quick-access Rotor stations for "Моя волна".
+    pub fn rotor_dashboard(&self) -> Result<Vec<WaveStation>, String> {
+        let body = self.get_json("/rotor/stations/dashboard")?;
+        Ok(parse_wave_stations(&body))
+    }
+
     /// Loads the next batch of tracks from "Моя волна" (Rotor station `user:onyourwave`).
+    #[allow(dead_code)]
     pub fn wave_tracks(&self, last_track_id: Option<&str>) -> Result<WaveBatch, String> {
+        self.wave_tracks_for_station("user:onyourwave", last_track_id)
+    }
+
+    /// Loads the next batch of tracks from a specific Rotor station (e.g. `user:onyourwave`, `genre:rock`).
+    pub fn wave_tracks_for_station(
+        &self,
+        station_id: &str,
+        last_track_id: Option<&str>,
+    ) -> Result<WaveBatch, String> {
         let path = if let Some(tid) = last_track_id {
-            format!("/rotor/station/user:onyourwave/tracks?queue={tid}")
+            format!("/rotor/station/{station_id}/tracks?queue={tid}")
         } else {
-            "/rotor/station/user:onyourwave/tracks".to_string()
+            format!("/rotor/station/{station_id}/tracks")
         };
         let body = self.get_json(&path)?;
         let batch_id = body
@@ -665,15 +700,16 @@ impl YandexMusicClient {
         Ok(WaveBatch { batch_id, tracks })
     }
 
-    /// Reports playback feedback to "Моя волна" (`radioStarted`, `trackStarted`, `trackFinished`, `skip`).
+    /// Reports playback feedback to a Rotor station (`radioStarted`, `trackStarted`, `trackFinished`, `skip`).
     pub fn wave_feedback(
         &self,
+        station_id: &str,
         event_type: &str,
         batch_id: &str,
         track: Option<&TrackItem>,
         total_played_sec: f32,
     ) {
-        let url = format!("{API_BASE}/rotor/station/user:onyourwave/feedback?batch-id={batch_id}");
+        let url = format!("{API_BASE}/rotor/station/{station_id}/feedback?batch-id={batch_id}");
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -828,9 +864,83 @@ pub fn build_signed_media_url(xml: &str) -> Result<String, String> {
     Ok(format!("https://{host}/get-mp3/{sign}/{ts}{path}"))
 }
 
+fn parse_wave_stations(body: &Value) -> Vec<WaveStation> {
+    let Some(arr) = body.pointer("/result/stations").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for entry in arr {
+        let Some(station) = entry.get("station") else {
+            continue;
+        };
+        let Some(id_type) = station.pointer("/id/type").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(tag) = station.pointer("/id/tag").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(name) = station.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let key = format!("{id_type}:{tag}");
+        if key == "user:onyourwave" || !seen.insert(key) {
+            continue;
+        }
+        let color_hex = station
+            .pointer("/icon/backgroundColor")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        out.push(WaveStation {
+            id_type: id_type.to_string(),
+            tag: tag.to_string(),
+            name: name.to_string(),
+            color_hex,
+        });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_rotor_dashboard_stations() {
+        let json = serde_json::json!({
+            "result": {
+                "stations": [
+                    {
+                        "station": {
+                            "id": { "type": "user", "tag": "onyourwave" },
+                            "name": "Моя волна",
+                            "icon": { "backgroundColor": "#ffcc00" }
+                        }
+                    },
+                    {
+                        "station": {
+                            "id": { "type": "genre", "tag": "altrock" },
+                            "name": "Альт-поп-рок",
+                            "icon": { "backgroundColor": "#D946EF" }
+                        }
+                    },
+                    {
+                        "station": {
+                            "id": { "type": "genre", "tag": "horrorcore" },
+                            "name": "Хорроркор",
+                            "icon": { "backgroundColor": "#2DD4BF" }
+                        }
+                    }
+                ]
+            }
+        });
+        let stations = parse_wave_stations(&json);
+        assert_eq!(stations.len(), 2);
+        assert_eq!(stations[0].station_id(), "genre:altrock");
+        assert_eq!(stations[0].name, "Альт-поп-рок");
+        assert_eq!(stations[0].color_hex.as_deref(), Some("#D946EF"));
+        assert_eq!(stations[1].station_id(), "genre:horrorcore");
+    }
 
     #[test]
     fn parses_xml_and_builds_media_url() {

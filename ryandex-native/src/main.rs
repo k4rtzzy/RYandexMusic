@@ -9,12 +9,13 @@ mod icons;
 mod lyrics;
 mod media_keys;
 mod smtc;
+mod stations;
 mod tray;
 mod updater;
 
 use api::{
     AccountInfo, AlbumItem, ArtistItem, DeviceCodeSession, DevicePollResult, PlaylistSummary,
-    SearchResults, TrackItem, WaveBatch, YandexMusicClient, OAUTH_URL,
+    SearchResults, TrackItem, WaveBatch, WaveStation, YandexMusicClient, OAUTH_URL,
 };
 use audio::{AudioEngine, EQ_LABELS, EQ_PRESETS};
 use cache::TrackCache;
@@ -76,7 +77,9 @@ enum WorkerEvent {
     WaveLoaded {
         batch: WaveBatch,
         append: bool,
+        autoplay: bool,
     },
+    WaveStationsLoaded(Vec<WaveStation>),
     PlaylistsLoaded(Vec<PlaylistSummary>),
     PlaylistCreated(PlaylistSummary),
     PlaylistDeleted(u64),
@@ -124,6 +127,13 @@ struct NativeApp {
 
     // My Wave (Rotor) state
     wave_batch_id: Option<String>,
+    wave_station_id: String,
+    wave_station_name: String,
+    wave_stations: Vec<WaveStation>,
+    wave_pills_scroll_x: f32,
+    wave_pills_target_x: f32,
+    wave_pills_track_key: String,
+    wave_pills_cache: Vec<(String, String, Color32)>,
     wave_active: bool,
     wave_loading: bool,
 
@@ -281,6 +291,13 @@ impl NativeApp {
             playlists: Vec::new(),
             liked_ids: HashSet::new(),
             wave_batch_id: None,
+            wave_station_id: "user:onyourwave".to_string(),
+            wave_station_name: "Моя волна".to_string(),
+            wave_stations: Vec::new(),
+            wave_pills_scroll_x: 0.0,
+            wave_pills_target_x: 0.0,
+            wave_pills_track_key: String::new(),
+            wave_pills_cache: Vec::new(),
             wave_active: false,
             wave_loading: false,
             output_devices,
@@ -654,9 +671,21 @@ impl NativeApp {
         };
         let tx = self.tx.clone();
         thread::spawn(move || {
-            if let Ok(tracks) = client.liked_tracks(acc.uid) {
-                let ids: HashSet<String> = tracks.into_iter().map(|t| t.id).collect();
-                let _ = tx.send(WorkerEvent::LikedIdsLoaded(ids));
+            if let Ok(ids) = client.liked_track_ids(acc.uid) {
+                let set: HashSet<String> = ids.into_iter().collect();
+                let _ = tx.send(WorkerEvent::LikedIdsLoaded(set));
+            }
+        });
+    }
+
+    fn load_wave_stations(&self) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            if let Ok(stations) = client.rotor_dashboard() {
+                let _ = tx.send(WorkerEvent::WaveStationsLoaded(stations));
             }
         });
     }
@@ -665,7 +694,7 @@ impl NativeApp {
         let Some(client) = self.client.clone() else {
             return;
         };
-        if self.wave_loading {
+        if self.wave_loading && append {
             return;
         }
         self.wave_loading = true;
@@ -673,21 +702,23 @@ impl NativeApp {
             self.active_tab = Tab::Wave;
             self.busy = true;
         }
+        let station_id = self.wave_station_id.clone();
         let last_id = if append {
             self.queue.last().map(|t| t.id.clone())
         } else {
             None
         };
         let tx = self.tx.clone();
-        thread::spawn(move || match client.wave_tracks(last_id.as_deref()) {
+        thread::spawn(move || match client.wave_tracks_for_station(&station_id, last_id.as_deref()) {
             Ok(batch) => {
                 if !append && !batch.batch_id.is_empty() {
-                    client.wave_feedback("radioStarted", &batch.batch_id, None, 0.0);
+                    client.wave_feedback(&station_id, "radioStarted", &batch.batch_id, None, 0.0);
                 }
-                let _ = tx.send(WorkerEvent::WaveLoaded { batch, append });
-                if autoplay {
-                    // Signal handled in WaveLoaded when queue is empty
-                }
+                let _ = tx.send(WorkerEvent::WaveLoaded {
+                    batch,
+                    append,
+                    autoplay,
+                });
             }
             Err(e) => {
                 let _ = tx.send(WorkerEvent::StatusError(format!("Моя волна: {e}")));
@@ -844,10 +875,11 @@ impl NativeApp {
         let (Some(client), Some(batch_id)) = (self.client.clone(), self.wave_batch_id.clone()) else {
             return;
         };
+        let station_id = self.wave_station_id.clone();
         let track_owned = track.cloned();
         let ev = event_type.to_string();
         thread::spawn(move || {
-            client.wave_feedback(&ev, &batch_id, track_owned.as_ref(), played_sec);
+            client.wave_feedback(&station_id, &ev, &batch_id, track_owned.as_ref(), played_sec);
         });
     }
 
@@ -1046,6 +1078,7 @@ impl NativeApp {
                     self.status_msg = None;
                     self.load_playlists();
                     self.preload_liked_ids();
+                    self.load_wave_stations();
                     self.load_wave(false, false);
                 }
                 WorkerEvent::AuthErr(e) => {
@@ -1102,7 +1135,11 @@ impl NativeApp {
                         }
                     });
                 }
-                WorkerEvent::WaveLoaded { batch, append } => {
+                WorkerEvent::WaveLoaded {
+                    batch,
+                    append,
+                    autoplay,
+                } => {
                     self.busy = false;
                     self.wave_loading = false;
                     self.wave_batch_id = Some(batch.batch_id);
@@ -1121,19 +1158,23 @@ impl NativeApp {
                         if self.active_tab == Tab::Wave {
                             self.tracks = batch.tracks.clone();
                         }
-                        if was_empty && !batch.tracks.is_empty() {
+                        if !batch.tracks.is_empty() && (autoplay || was_empty || !self.queue.is_empty()) {
                             self.queue = batch.tracks;
                             self.current_index = Some(0);
-                            let first = self.queue[0].clone();
-                            if let Some(url) = first.cover_url("400x400") {
-                                self.ensure_cover(&url);
+                            if autoplay {
+                                self.play_queue_index(0);
+                            } else if was_empty {
+                                let first = self.queue[0].clone();
+                                if let Some(url) = first.cover_url("400x400") {
+                                    self.ensure_cover(&url);
+                                }
+                                self.current_track = Some(first);
                             }
-                            self.current_track = Some(first);
-                        } else if !self.queue.is_empty() && !batch.tracks.is_empty() {
-                            self.queue = batch.tracks;
-                            self.current_index = Some(0);
                         }
                     }
+                }
+                WorkerEvent::WaveStationsLoaded(stations) => {
+                    self.wave_stations = stations;
                 }
                 WorkerEvent::PlaylistsLoaded(list) => {
                     self.playlists = list;
@@ -1741,8 +1782,37 @@ impl NativeApp {
         let mut do_open_lyrics = false;
         let mut do_toggle_mute = false;
         let mut do_add_to_playlist: Option<(u64, TrackItem)> = None;
+        let mut do_select_station: Option<(String, String)> = None;
         let mut new_volume: Option<f32> = None;
         let mut seek_target: Option<Duration> = None;
+        let active_station_id = self.wave_station_id.clone();
+        let active_station_name = self.wave_station_name.clone();
+
+        // Rebuild context-ranked 100+ station list only when track, active station, or dashboard changes
+        let track_key = format!(
+            "{}|{}|{}",
+            cur_track.as_ref().map(|t| t.id.as_str()).unwrap_or(""),
+            active_station_id,
+            self.wave_stations.len()
+        );
+        if self.wave_pills_track_key != track_key {
+            let (tt, ta, tal) = match cur_track.as_ref() {
+                Some(t) => (t.title.as_str(), t.artists.as_str(), t.album.as_str()),
+                None => ("", "", ""),
+            };
+            self.wave_pills_cache = stations::build_ranked_station_list(
+                &active_station_id,
+                &self.wave_stations,
+                tt,
+                ta,
+                tal,
+            );
+            self.wave_pills_track_key = track_key;
+            self.wave_pills_target_x = 0.0;
+        }
+        let chips_list = self.wave_pills_cache.clone();
+        let mut pills_scroll_x = self.wave_pills_scroll_x;
+        let mut pills_target_x = self.wave_pills_target_x;
 
         egui::CentralPanel::default()
             .frame(Frame::new().fill(BG_ROOT))
@@ -1755,28 +1825,35 @@ impl NativeApp {
                 };
                 self.draw_ambient_glow(ctx, ui, rect, pulse);
 
-                // Pure centered My Wave hero stage (no left preset column)
+                // Pure centered My Wave hero stage with subtle quick-station pills at the bottom
                 let stage_rect = rect;
                 let stage_cx = stage_rect.center().x;
                 let stage_cy = stage_rect.center().y;
                 let h = stage_rect.height();
+                let show_pills = !chips_list.is_empty();
+                let pills_reserve = if show_pills { 56.0_f32 } else { 0.0_f32 };
 
-                let cover_dim = (h * 0.24).clamp(112.0, 196.0);
-                let title_size = (h * 0.068).clamp(28.0, 52.0);
-                let pill_w = (stage_rect.width() * 0.56).clamp(260.0, 440.0);
+                let cover_dim = ((h - pills_reserve) * 0.24).clamp(100.0, 188.0);
+                let title_size = ((h - pills_reserve) * 0.066).clamp(26.0, 50.0);
+                let pill_w = (stage_rect.width() * 0.54).clamp(250.0, 440.0);
                 let pill_h = 46.0_f32;
-                let play_d = (h * 0.085).clamp(52.0, 64.0);
+                let play_d = ((h - pills_reserve) * 0.085).clamp(50.0, 62.0);
 
                 if let Some(ref t) = cur_track {
                     // Total height of stacked elements: headline + gap + cover + gap + pill + gap + transport + gap + volume bar
-                    let block_h = title_size + 22.0 + cover_dim + 22.0 + pill_h + 18.0 + play_d + 20.0 + 20.0;
-                    let mut y = (stage_cy - block_h * 0.5).max(stage_rect.top() + 36.0);
+                    let block_h = title_size + 20.0 + cover_dim + 20.0 + pill_h + 16.0 + play_d + 20.0 + 20.0;
+                    let mut y = (stage_cy - pills_reserve * 0.45 - block_h * 0.5).max(stage_rect.top() + 36.0);
 
                     // Top subtle label
+                    let top_label = if active_station_id == "user:onyourwave" {
+                        "Моя волна".to_string()
+                    } else {
+                        format!("Моя волна · {active_station_name}")
+                    };
                     ui.painter().text(
                         pos2(stage_cx, (stage_rect.top() + 26.0).min(y - 16.0)),
                         Align2::CENTER_CENTER,
-                        "Моя волна",
+                        top_label,
                         FontId::proportional(14.0),
                         ACCENT,
                     );
@@ -2138,7 +2215,163 @@ impl NativeApp {
                         }
                     }
                 }
+
+                // Smooth wheel-scrollable carousel of 100+ track-contextual Rotor station pills
+                if show_pills {
+                    let chip_h = 32.0_f32;
+                    let gap = 8.0_f32;
+                    let font = FontId::proportional(12.0);
+                    let widths: Vec<f32> = chips_list
+                        .iter()
+                        .map(|(_, label, _)| {
+                            let short = truncate_chars(label, 22);
+                            let galley = ui.painter().layout_no_wrap(short, font.clone(), Color32::WHITE);
+                            (galley.size().x + 34.0).clamp(84.0, 190.0)
+                        })
+                        .collect();
+                    let total_w: f32 = widths.iter().sum::<f32>()
+                        + gap * (chips_list.len().saturating_sub(1) as f32);
+
+                    // Show 3 to 5 pills at a time depending on window width
+                    let visible_target = if stage_rect.width() >= 960.0 {
+                        5
+                    } else if stage_rect.width() >= 700.0 {
+                        4
+                    } else {
+                        3
+                    };
+                    let est_avg = 136.0_f32;
+                    let view_w = (visible_target as f32 * est_avg + (visible_target - 1) as f32 * gap)
+                        .min((stage_rect.width() - 96.0).max(260.0));
+                    let chips_y = (stage_rect.bottom() - 30.0).max(stage_cy + 142.0);
+                    let strip_rect = Rect::from_center_size(
+                        pos2(stage_cx, chips_y),
+                        Vec2::new(view_w, chip_h + 6.0),
+                    );
+                    let max_scroll = (total_w - view_w).max(0.0);
+
+                    // Mouse wheel scrolling while hovering the strip
+                    let hovered_strip = ui.input(|i| {
+                        i.pointer
+                            .hover_pos()
+                            .map(|p| strip_rect.expand2(Vec2::new(28.0, 14.0)).contains(p))
+                            .unwrap_or(false)
+                    });
+                    if hovered_strip && max_scroll > 0.0 {
+                        let (sd_x, sd_y) = ui.input(|i| (i.smooth_scroll_delta.x, i.smooth_scroll_delta.y));
+                        let delta = if sd_x.abs() > sd_y.abs() { sd_x } else { sd_y };
+                        if delta.abs() > 0.01 {
+                            pills_target_x = (pills_target_x - delta * 2.1).clamp(0.0, max_scroll);
+                        }
+                    }
+
+                    // Left / right subtle arrow buttons
+                    let arrow_size = Vec2::splat(26.0);
+                    let left_r = Rect::from_center_size(pos2(strip_rect.left() - 20.0, chips_y), arrow_size);
+                    let right_r = Rect::from_center_size(pos2(strip_rect.right() + 20.0, chips_y), arrow_size);
+                    let left_resp = ui.interact(left_r, ui.id().with("wave_pills_left"), Sense::click());
+                    let right_resp = ui.interact(right_r, ui.id().with("wave_pills_right"), Sense::click());
+                    if left_resp.hovered() && pills_target_x > 1.0 {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    if right_resp.hovered() && pills_target_x < max_scroll - 1.0 {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    if pills_target_x > 1.0 {
+                        ui.painter().circle_filled(
+                            left_r.center(),
+                            13.0,
+                            Color32::from_rgba_unmultiplied(255, 255, 255, if left_resp.hovered() { 34 } else { 14 }),
+                        );
+                        ui.painter().text(left_r.center(), Align2::CENTER_CENTER, "‹", FontId::proportional(17.0), Color32::WHITE);
+                        if left_resp.clicked() {
+                            pills_target_x = (pills_target_x - 240.0).max(0.0);
+                        }
+                    }
+                    if pills_target_x < max_scroll - 1.0 {
+                        ui.painter().circle_filled(
+                            right_r.center(),
+                            13.0,
+                            Color32::from_rgba_unmultiplied(255, 255, 255, if right_resp.hovered() { 34 } else { 14 }),
+                        );
+                        ui.painter().text(right_r.center(), Align2::CENTER_CENTER, "›", FontId::proportional(17.0), Color32::WHITE);
+                        if right_resp.clicked() {
+                            pills_target_x = (pills_target_x + 240.0).min(max_scroll);
+                        }
+                    }
+
+                    // Smooth exponential interpolation toward target offset
+                    pills_target_x = pills_target_x.clamp(0.0, max_scroll);
+                    let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
+                    let diff = pills_target_x - pills_scroll_x;
+                    if diff.abs() > 0.25 {
+                        pills_scroll_x += diff * (1.0 - (-dt * 12.0).exp());
+                        ctx.request_repaint();
+                    } else {
+                        pills_scroll_x = pills_target_x;
+                    }
+
+                    // Draw clipped pills inside strip_rect
+                    let clip_painter = ui.painter().with_clip_rect(strip_rect);
+                    let mut cur_x = strip_rect.left() - pills_scroll_x;
+                    for (i, ((sid, label, dot_col), cw)) in chips_list.iter().zip(widths.iter()).enumerate() {
+                        let next_x = cur_x + cw;
+                        if next_x >= strip_rect.left() - 2.0 && cur_x <= strip_rect.right() + 2.0 {
+                            let chip_r = Rect::from_min_size(
+                                pos2(cur_x, chips_y - chip_h * 0.5),
+                                Vec2::new(*cw, chip_h),
+                            );
+                            let vis_hit = chip_r.intersect(strip_rect);
+                            let c_resp = ui.interact(
+                                vis_hit,
+                                ui.id().with(("wave_chip", i, sid)),
+                                Sense::click(),
+                            );
+                            if c_resp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            let is_active = *sid == active_station_id;
+                            let bg = if is_active {
+                                Color32::from_rgba_unmultiplied(dot_col.r(), dot_col.g(), dot_col.b(), 52)
+                            } else if c_resp.hovered() {
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 30)
+                            } else {
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 14)
+                            };
+                            let border = if is_active {
+                                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(dot_col.r(), dot_col.g(), dot_col.b(), 150))
+                            } else {
+                                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 26))
+                            };
+                            clip_painter.rect_filled(chip_r, CornerRadius::same(16), bg);
+                            clip_painter.rect_stroke(chip_r, CornerRadius::same(16), border, egui::StrokeKind::Inside);
+                            clip_painter.circle_filled(
+                                pos2(chip_r.left() + 12.0, chip_r.center().y),
+                                4.0,
+                                *dot_col,
+                            );
+                            clip_painter.text(
+                                pos2(chip_r.left() + 22.0, chip_r.center().y),
+                                Align2::LEFT_CENTER,
+                                truncate_chars(label, 22),
+                                font.clone(),
+                                if is_active || c_resp.hovered() {
+                                    Color32::WHITE
+                                } else {
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 215)
+                                },
+                            );
+                            if c_resp.clicked() && !is_active {
+                                do_select_station = Some((sid.clone(), label.clone()));
+                            }
+                        }
+                        cur_x = next_x + gap;
+                    }
+                }
             });
+
+        self.wave_pills_scroll_x = pills_scroll_x;
+        self.wave_pills_target_x = pills_target_x;
 
         if do_toggle_mute {
             if self.cfg.volume > 0.001 {
@@ -2172,6 +2405,12 @@ impl NativeApp {
             self.add_track_to_playlist(kind, &track);
         }
         if do_refresh {
+            self.load_wave(false, true);
+        }
+        if let Some((sid, sname)) = do_select_station {
+            self.wave_station_id = sid;
+            self.wave_station_name = sname;
+            self.wave_loading = false;
             self.load_wave(false, true);
         }
         if do_open_queue {
@@ -2605,6 +2844,11 @@ impl NativeApp {
                     if ui.button("Проверить обновления").clicked() {
                         self.check_updates();
                     }
+                    ui.label(
+                        RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                            .size(12.0)
+                            .color(TEXT_MUTED),
+                    );
                 });
 
                 if let Some((ref msg, ref url_opt)) = self.update_status {
