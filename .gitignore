@@ -9,7 +9,14 @@ Cargo.lock.bak
 *.pdb
 *.deb
 *.tar.gz
+*.apk
+*.aab
 dist/
+
+# Android build artifacts
+**/build/
+**/.gradle/
+local.properties
 
 # Local user data, configs & secrets
 config.json

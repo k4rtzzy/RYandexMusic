@@ -94,3 +94,39 @@ jobs:
             dist/linux/RYandexMusic-Linux-x86_64.tar.gz
             dist/linux/RYandexMusic-Linux-x86_64.deb
           generate_release_notes: true
+
+  android-build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build Android debug APK
+        working-directory: ryandex-android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Prepare Android release asset
+        run: cp ryandex-android/app/build/outputs/apk/debug/app-debug.apk RYandexMusic-Android.apk
+
+      - name: Upload Android artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: RYandexMusic-Android-APK
+          path: RYandexMusic-Android.apk
+
+      - name: Publish GitHub Release (Android)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: RYandexMusic-Android.apk
+          generate_release_notes: true
