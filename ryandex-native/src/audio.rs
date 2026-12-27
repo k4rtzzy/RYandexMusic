@@ -1,3 +1,4 @@
+use rodio::cpal::traits::{DeviceTrait, HostTrait};
 use rodio::{Decoder, OutputStream, Sink, Source};
 use std::f32::consts::PI;
 use std::io::Cursor;
@@ -38,6 +39,35 @@ pub enum AudioCommand {
     SetVolume(f32),
     Seek(Duration),
     SetEq { enabled: bool, bands: [f32; 10] },
+    SetNormalize(bool),
+    SetDevice(Option<String>),
+}
+
+/// Lists available Windows audio output device names.
+pub fn list_output_devices() -> Vec<String> {
+    let host = rodio::cpal::default_host();
+    let Ok(devices) = host.output_devices() else {
+        return Vec::new();
+    };
+    devices
+        .filter_map(|d| d.name().ok())
+        .collect()
+}
+
+fn open_output_stream(
+    preferred: Option<&str>,
+) -> Option<(OutputStream, rodio::OutputStreamHandle)> {
+    if let Some(name) = preferred {
+        let host = rodio::cpal::default_host();
+        if let Ok(mut devices) = host.output_devices() {
+            if let Some(dev) = devices.find(|d| d.name().ok().as_deref() == Some(name)) {
+                if let Ok(pair) = OutputStream::try_from_device(&dev) {
+                    return Some(pair);
+                }
+            }
+        }
+    }
+    OutputStream::try_default().ok()
 }
 
 #[derive(Clone, Copy)]
@@ -105,6 +135,7 @@ impl BiquadState {
 #[derive(Clone)]
 struct EqParams {
     enabled: bool,
+    normalize: bool,
     bands: [f32; 10],
     version: u64,
 }
@@ -114,8 +145,8 @@ struct EqSource<S: Source<Item = f32>> {
     params: Arc<Mutex<EqParams>>,
     last_version: u64,
     enabled: bool,
+    normalize: bool,
     coeffs: [BiquadCoeffs; 10],
-    // Up to 8 channels, 10 bands each
     states: [[BiquadState; 10]; 8],
     channel_idx: usize,
     channels: usize,
@@ -126,16 +157,17 @@ impl<S: Source<Item = f32>> EqSource<S> {
     fn new(inner: S, params: Arc<Mutex<EqParams>>) -> Self {
         let channels = (inner.channels() as usize).clamp(1, 8);
         let sample_rate = inner.sample_rate().max(8000) as f32;
-        let (enabled, bands, version) = params
+        let (enabled, normalize, bands, version) = params
             .lock()
-            .map(|p| (p.enabled, p.bands, p.version))
-            .unwrap_or((false, [0.0; 10], 0));
+            .map(|p| (p.enabled, p.normalize, p.bands, p.version))
+            .unwrap_or((false, false, [0.0; 10], 0));
         let coeffs = build_coeffs(sample_rate, &bands);
         Self {
             inner,
             params,
             last_version: version,
             enabled,
+            normalize,
             coeffs,
             states: [[BiquadState::default(); 10]; 8],
             channel_idx: 0,
@@ -149,6 +181,7 @@ impl<S: Source<Item = f32>> EqSource<S> {
             if p.version != self.last_version {
                 self.last_version = p.version;
                 self.enabled = p.enabled;
+                self.normalize = p.normalize;
                 self.coeffs = build_coeffs(self.sample_rate, &p.bands);
             }
         }
@@ -183,6 +216,11 @@ impl<S: Source<Item = f32>> Iterator for EqSource<S> {
             for b in 0..10 {
                 sample = self.states[ch][b].process(&self.coeffs[b], sample);
             }
+        }
+        if self.normalize {
+            // Soft loudness lift + tanh limiter to prevent harsh clipping
+            sample = (sample * 1.18).tanh();
+        } else {
             sample = sample.clamp(-1.0, 1.0);
         }
         Some(sample)
@@ -224,18 +262,26 @@ pub fn ui_volume_to_gain(ui_vol: f32) -> f32 {
 }
 
 impl AudioEngine {
-    pub fn spawn(initial_volume: f32, eq_enabled: bool, eq_bands: [f32; 10]) -> Self {
+    pub fn spawn(
+        initial_volume: f32,
+        eq_enabled: bool,
+        eq_bands: [f32; 10],
+        normalize: bool,
+        preferred_device: Option<String>,
+    ) -> Self {
         let (tx, rx): (Sender<AudioCommand>, Receiver<AudioCommand>) = mpsc::channel();
         let snapshot = Arc::new(Mutex::new(AudioSnapshot::default()));
         let snap_bg = Arc::clone(&snapshot);
         let eq_params = Arc::new(Mutex::new(EqParams {
             enabled: eq_enabled,
+            normalize,
             bands: eq_bands,
             version: 1,
         }));
 
         thread::spawn(move || {
-            let Ok((_stream, handle)) = OutputStream::try_default() else {
+            let Some((mut _stream, mut handle)) = open_output_stream(preferred_device.as_deref())
+            else {
                 if let Ok(mut s) = snap_bg.lock() {
                     s.error = Some("Не найдено аудиоустройство вывода".to_string());
                 }
@@ -325,6 +371,27 @@ impl AudioEngine {
                                 p.version = p.version.wrapping_add(1);
                             }
                         }
+                        AudioCommand::SetNormalize(norm) => {
+                            if let Ok(mut p) = eq_params.lock() {
+                                p.normalize = norm;
+                                p.version = p.version.wrapping_add(1);
+                            }
+                        }
+                        AudioCommand::SetDevice(dev) => {
+                            if let Some((new_stream, new_handle)) =
+                                open_output_stream(dev.as_deref())
+                            {
+                                _stream = new_stream;
+                                handle = new_handle;
+                                if let Some(old) = sink.take() {
+                                    old.stop();
+                                }
+                                if let Ok(mut s) = snap_bg.lock() {
+                                    s.is_playing = false;
+                                    s.is_paused = false;
+                                }
+                            }
+                        }
                     },
                     Err(mpsc::RecvTimeoutError::Timeout) => {
                         if let Some(ref cur) = sink {
@@ -370,6 +437,14 @@ impl AudioEngine {
 
     pub fn set_eq(&self, enabled: bool, bands: [f32; 10]) {
         let _ = self.tx.send(AudioCommand::SetEq { enabled, bands });
+    }
+
+    pub fn set_normalize(&self, normalize: bool) {
+        let _ = self.tx.send(AudioCommand::SetNormalize(normalize));
+    }
+
+    pub fn set_device(&self, device: Option<String>) {
+        let _ = self.tx.send(AudioCommand::SetDevice(device));
     }
 
     pub fn snapshot(&self) -> AudioSnapshot {

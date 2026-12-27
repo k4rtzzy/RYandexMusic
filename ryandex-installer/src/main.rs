@@ -17,7 +17,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 const APP_BYTES: &[u8] = include_bytes!("../../ryandex-native/target/release/ryandex-native.exe");
 const APP_NAME: &str = "RYandexMusic";
-const APP_VERSION: &str = "0.4.0";
+const APP_VERSION: &str = "0.5.0";
 const EXE_NAME: &str = "RYandexMusic.exe";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const UNINSTALL_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\RYandexMusic";

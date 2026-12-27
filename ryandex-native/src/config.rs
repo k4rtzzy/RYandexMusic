@@ -2,6 +2,21 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum RepeatMode {
+    #[default]
+    Off,
+    All,
+    One,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum AppTheme {
+    #[default]
+    Graphite,
+    Oled,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HistoryEntry {
     pub id: String,
@@ -24,6 +39,26 @@ pub struct NativeConfig {
     #[serde(default)]
     pub eq_enabled: bool,
     #[serde(default)]
+    pub normalize_audio: bool,
+    #[serde(default)]
+    pub shuffle: bool,
+    #[serde(default)]
+    pub repeat_mode: RepeatMode,
+    #[serde(default)]
+    pub theme: AppTheme,
+    #[serde(default)]
+    pub discord_rpc: bool,
+    #[serde(default)]
+    pub audio_device: Option<String>,
+    #[serde(default)]
+    pub window_width: Option<f32>,
+    #[serde(default)]
+    pub window_height: Option<f32>,
+    #[serde(default)]
+    pub last_queue: Vec<HistoryEntry>,
+    #[serde(default)]
+    pub last_index: Option<usize>,
+    #[serde(default)]
     pub recent_tracks: Vec<HistoryEntry>,
 }
 
@@ -38,6 +73,16 @@ impl Default for NativeConfig {
             volume: 0.7,
             eq_bands: default_eq(),
             eq_enabled: false,
+            normalize_audio: false,
+            shuffle: false,
+            repeat_mode: RepeatMode::Off,
+            theme: AppTheme::Graphite,
+            discord_rpc: true,
+            audio_device: None,
+            window_width: None,
+            window_height: None,
+            last_queue: Vec::new(),
+            last_index: None,
             recent_tracks: Vec::new(),
         }
     }

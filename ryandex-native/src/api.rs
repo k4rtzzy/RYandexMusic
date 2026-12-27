@@ -141,6 +141,27 @@ pub struct PlaylistSummary {
     pub track_count: u64,
 }
 
+#[derive(Debug, Clone)]
+pub struct ArtistItem {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct AlbumItem {
+    pub id: String,
+    pub title: String,
+    pub artists: String,
+    pub year: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SearchResults {
+    pub tracks: Vec<TrackItem>,
+    pub artists: Vec<ArtistItem>,
+    pub albums: Vec<AlbumItem>,
+}
+
 #[derive(Clone)]
 pub struct YandexMusicClient {
     http: Client,
@@ -255,6 +276,108 @@ impl YandexMusicClient {
         })
     }
 
+    pub fn search_all(&self, query: &str) -> Result<SearchResults, String> {
+        let q = query.trim();
+        if q.is_empty() {
+            return Ok(SearchResults::default());
+        }
+        let encoded = url::form_urlencoded::byte_serialize(q.as_bytes()).collect::<String>();
+        let body = self.get_json(&format!("/search?type=all&text={encoded}&page=0&nocorrect=false"))?;
+        let tracks = body
+            .pointer("/result/tracks/results")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(parse_track).collect())
+            .unwrap_or_default();
+        let artists = body
+            .pointer("/result/artists/results")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .take(8)
+                    .filter_map(|v| {
+                        let id = v.get("id").and_then(|x| {
+                            x.as_str()
+                                .map(str::to_string)
+                                .or_else(|| x.as_u64().map(|n| n.to_string()))
+                        })?;
+                        let name = v.get("name")?.as_str()?.to_string();
+                        Some(ArtistItem { id, name })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let albums = body
+            .pointer("/result/albums/results")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .take(8)
+                    .filter_map(|v| {
+                        let id = v.get("id").and_then(|x| {
+                            x.as_str()
+                                .map(str::to_string)
+                                .or_else(|| x.as_u64().map(|n| n.to_string()))
+                        })?;
+                        let title = v.get("title")?.as_str()?.to_string();
+                        let artists = v
+                            .get("artists")
+                            .and_then(Value::as_array)
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|x| x.get("name").and_then(Value::as_str))
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            })
+                            .unwrap_or_default();
+                        let year = v.get("year").and_then(Value::as_u64);
+                        Some(AlbumItem {
+                            id,
+                            title,
+                            artists,
+                            year,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(SearchResults {
+            tracks,
+            artists,
+            albums,
+        })
+    }
+
+    pub fn artist_tracks(&self, artist_id: &str) -> Result<Vec<TrackItem>, String> {
+        let body = self.get_json(&format!("/artists/{artist_id}/tracks?page=0&page-size=50"))?;
+        let arr = body
+            .pointer("/result/tracks")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        Ok(arr.iter().filter_map(parse_track).collect())
+    }
+
+    pub fn album_tracks(&self, album_id: &str) -> Result<Vec<TrackItem>, String> {
+        let body = self.get_json(&format!("/albums/{album_id}/with-tracks"))?;
+        let volumes = body
+            .pointer("/result/volumes")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut out = Vec::new();
+        for vol in volumes {
+            if let Some(arr) = vol.as_array() {
+                for t in arr {
+                    if let Some(item) = parse_track(t) {
+                        out.push(item);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    #[allow(dead_code)]
     pub fn search_tracks(&self, query: &str) -> Result<Vec<TrackItem>, String> {
         let q = query.trim();
         if q.is_empty() {
@@ -571,6 +694,7 @@ impl YandexMusicClient {
     }
 
     /// Updates "Моя волна" tuning (`moodEnergy`, `diversity`, `language`).
+    #[allow(dead_code)]
     pub fn set_wave_settings(
         &self,
         mood_energy: &str,

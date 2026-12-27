@@ -4,19 +4,22 @@ mod api;
 mod audio;
 mod cache;
 mod config;
+mod discord;
 mod icons;
 mod lyrics;
 mod media_keys;
 mod smtc;
 mod tray;
+mod updater;
 
 use api::{
-    AccountInfo, DeviceCodeSession, DevicePollResult, PlaylistSummary, TrackItem, WaveBatch,
-    YandexMusicClient, OAUTH_URL,
+    AccountInfo, AlbumItem, ArtistItem, DeviceCodeSession, DevicePollResult, PlaylistSummary,
+    SearchResults, TrackItem, WaveBatch, YandexMusicClient, OAUTH_URL,
 };
 use audio::{AudioEngine, EQ_LABELS, EQ_PRESETS};
 use cache::TrackCache;
-use config::{HistoryEntry, NativeConfig};
+use config::{AppTheme, HistoryEntry, NativeConfig, RepeatMode};
+use discord::DiscordRpc;
 use eframe::egui::{
     self, pos2, Align, Align2, Color32, ColorImage, CornerRadius, CursorIcon, FontId, Frame,
     Layout, Margin, Rect, RichText, Sense, Stroke, TextureHandle, TextureOptions, Vec2,
@@ -43,7 +46,7 @@ const HAIRLINE: Color32 = Color32::from_rgb(0x22, 0x22, 0x28);
 const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xF2, 0xF2, 0xF5);
 const TEXT_SECONDARY: Color32 = Color32::from_rgb(0xB4, 0xB4, 0xBE);
 const TEXT_MUTED: Color32 = Color32::from_rgb(0x7E, 0x7E, 0x8A);
-const MAX_COVER_TEXTURES: usize = 80;
+const MAX_COVER_TEXTURES: usize = 250;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Tab {
@@ -68,6 +71,8 @@ enum WorkerEvent {
         tab: Tab,
         tracks: Vec<TrackItem>,
     },
+    SearchLoaded(SearchResults),
+    UpdateCheckDone(updater::UpdateCheckResult),
     WaveLoaded {
         batch: WaveBatch,
         append: bool,
@@ -111,6 +116,8 @@ struct NativeApp {
 
     active_tab: Tab,
     search_query: String,
+    search_artists: Vec<ArtistItem>,
+    search_albums: Vec<AlbumItem>,
     tracks: Vec<TrackItem>,
     playlists: Vec<PlaylistSummary>,
     liked_ids: HashSet<String>,
@@ -119,9 +126,11 @@ struct NativeApp {
     wave_batch_id: Option<String>,
     wave_active: bool,
     wave_loading: bool,
-    wave_mood: String,
-    wave_diversity: String,
-    wave_language: String,
+
+    // Settings helpers
+    output_devices: Vec<String>,
+    update_status: Option<(String, Option<String>)>,
+    discord: DiscordRpc,
 
     // Album covers (bounded LRU) & extracted ambient colors
     covers: HashMap<String, TextureHandle>,
@@ -211,7 +220,15 @@ impl NativeApp {
 
         let cfg = NativeConfig::load();
         let cache = TrackCache::default_location();
-        let audio = AudioEngine::spawn(cfg.volume, cfg.eq_enabled, cfg.eq_bands);
+        let audio = AudioEngine::spawn(
+            cfg.volume,
+            cfg.eq_enabled,
+            cfg.eq_bands,
+            cfg.normalize_audio,
+            cfg.audio_device.clone(),
+        );
+        let output_devices = audio::list_output_devices();
+        let discord = DiscordRpc::spawn();
         let (tx, rx) = mpsc::channel();
 
         let (_unused_media_tx, media_rx) = mpsc::channel();
@@ -258,15 +275,17 @@ impl NativeApp {
             show_new_playlist: false,
             active_tab: Tab::Wave,
             search_query: String::new(),
+            search_artists: Vec::new(),
+            search_albums: Vec::new(),
             tracks: Vec::new(),
             playlists: Vec::new(),
             liked_ids: HashSet::new(),
             wave_batch_id: None,
             wave_active: false,
             wave_loading: false,
-            wave_mood: "all".to_string(),
-            wave_diversity: "default".to_string(),
-            wave_language: "any".to_string(),
+            output_devices,
+            update_status: None,
+            discord,
             covers: HashMap::new(),
             cover_order: Vec::new(),
             cover_colors: HashMap::new(),
@@ -375,22 +394,101 @@ impl NativeApp {
         }
     }
 
-    fn apply_wave_settings(&mut self, mood: &str, diversity: &str, language: &str) {
-        self.wave_mood = mood.to_string();
-        self.wave_diversity = diversity.to_string();
-        self.wave_language = language.to_string();
-        if let Some(client) = self.client.clone() {
-            let m = self.wave_mood.clone();
-            let d = self.wave_diversity.clone();
-            let l = self.wave_language.clone();
-            let tx = self.tx.clone();
-            thread::spawn(move || {
-                if let Err(e) = client.set_wave_settings(&m, &d, &l) {
-                    let _ = tx.send(WorkerEvent::StatusError(e));
-                }
+    fn check_updates(&mut self) {
+        self.update_status = Some(("Проверка...".to_string(), None));
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = updater::check_latest_release(env!("CARGO_PKG_VERSION"));
+            let _ = tx.send(WorkerEvent::UpdateCheckDone(res));
+        });
+    }
+
+    fn open_local_files(&mut self) {
+        let Some(files) = rfd::FileDialog::new()
+            .add_filter("Audio", &["mp3", "flac", "m4a", "wav", "ogg", "aac"])
+            .pick_files()
+        else {
+            return;
+        };
+        let mut added = Vec::new();
+        for path in files {
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Локальный трек")
+                .to_string();
+            let full = path.to_string_lossy().to_string();
+            added.push(TrackItem {
+                id: format!("local:{full}"),
+                title: stem,
+                artists: "Локальный файл".to_string(),
+                album: String::new(),
+                album_id: None,
+                cover_uri: None,
+                duration_ms: 0,
+                available: true,
+                local_path: Some(full),
             });
         }
-        self.load_wave(false, false);
+        if !added.is_empty() {
+            self.play_from_list(added, 0, false);
+        }
+    }
+
+    fn load_artist(&mut self, artist: ArtistItem) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.busy = true;
+        let tab = Tab::Playlist(0, artist.name);
+        self.active_tab = tab.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || match client.artist_tracks(&artist.id) {
+            Ok(tracks) => {
+                let _ = tx.send(WorkerEvent::TracksLoaded { tab, tracks });
+            }
+            Err(e) => {
+                let _ = tx.send(WorkerEvent::StatusError(e));
+            }
+        });
+    }
+
+    fn load_album(&mut self, album: AlbumItem) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.busy = true;
+        let tab = Tab::Playlist(0, album.title);
+        self.active_tab = tab.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || match client.album_tracks(&album.id) {
+            Ok(tracks) => {
+                let _ = tx.send(WorkerEvent::TracksLoaded { tab, tracks });
+            }
+            Err(e) => {
+                let _ = tx.send(WorkerEvent::StatusError(e));
+            }
+        });
+    }
+
+    fn sync_discord(&self) {
+        if !self.cfg.discord_rpc {
+            self.discord.clear();
+            return;
+        }
+        let snap = self.audio.snapshot();
+        if let Some(ref t) = self.current_track {
+            self.discord.update(
+                t.title.clone(),
+                t.artists.clone(),
+                t.cover_url("200x200"),
+                t.duration_ms / 1000,
+                self.elapsed_duration().as_secs(),
+                snap.is_playing && !snap.is_paused,
+            );
+        } else {
+            self.discord.clear();
+        }
     }
 
     fn set_status(&mut self, msg: impl Into<String>, is_error: bool) {
@@ -648,12 +746,9 @@ impl NativeApp {
         self.busy = true;
         self.active_tab = Tab::Search;
         let tx = self.tx.clone();
-        thread::spawn(move || match client.search_tracks(&q) {
-            Ok(tracks) => {
-                let _ = tx.send(WorkerEvent::TracksLoaded {
-                    tab: Tab::Search,
-                    tracks,
-                });
+        thread::spawn(move || match client.search_all(&q) {
+            Ok(res) => {
+                let _ = tx.send(WorkerEvent::SearchLoaded(res));
             }
             Err(e) => {
                 let _ = tx.send(WorkerEvent::StatusError(e));
@@ -872,13 +967,35 @@ impl NativeApp {
         if self.queue.is_empty() {
             return;
         }
+        if !skipped && self.cfg.repeat_mode == RepeatMode::One {
+            if let Some(idx) = self.current_index {
+                self.play_queue_index(idx);
+                return;
+            }
+        }
+        if self.cfg.shuffle && self.queue.len() > 1 {
+            let seed = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos() as usize)
+                .unwrap_or(1);
+            let cur = self.current_index.unwrap_or(0);
+            let mut next = seed % self.queue.len();
+            if next == cur {
+                next = (next + 1) % self.queue.len();
+            }
+            self.play_queue_index(next);
+            return;
+        }
         let next = self.current_index.map(|i| i + 1).unwrap_or(0);
         if next < self.queue.len() {
             self.play_queue_index(next);
         } else if self.wave_active {
             self.load_wave(true, false);
+        } else if self.cfg.repeat_mode == RepeatMode::All {
+            self.play_queue_index(0);
         } else {
             self.audio.stop();
+            self.sync_discord();
         }
     }
 
@@ -964,6 +1081,27 @@ impl NativeApp {
                         self.tracks = tracks;
                     }
                 }
+                WorkerEvent::SearchLoaded(res) => {
+                    self.busy = false;
+                    if self.active_tab == Tab::Search {
+                        self.search_artists = res.artists;
+                        self.search_albums = res.albums;
+                        self.tracks = res.tracks;
+                    }
+                }
+                WorkerEvent::UpdateCheckDone(res) => {
+                    self.update_status = Some(match res {
+                        updater::UpdateCheckResult::UpToDate(tag) => {
+                            (format!("Установлена последняя версия ({tag})"), None)
+                        }
+                        updater::UpdateCheckResult::UpdateAvailable { tag, url } => {
+                            (format!("Доступно обновление {tag}"), Some(url))
+                        }
+                        updater::UpdateCheckResult::Error(e) => {
+                            (format!("Не удалось проверить: {e}"), None)
+                        }
+                    });
+                }
                 WorkerEvent::WaveLoaded { batch, append } => {
                     self.busy = false;
                     self.wave_loading = false;
@@ -1033,9 +1171,26 @@ impl NativeApp {
                         duration_ms: track.duration_ms,
                         local_path: track.local_path.clone(),
                     });
+                    self.cfg.last_queue = self
+                        .queue
+                        .iter()
+                        .take(40)
+                        .map(|q| HistoryEntry {
+                            id: q.id.clone(),
+                            title: q.title.clone(),
+                            artists: q.artists.clone(),
+                            album: q.album.clone(),
+                            album_id: q.album_id.clone(),
+                            cover_uri: q.cover_uri.clone(),
+                            duration_ms: q.duration_ms,
+                            local_path: q.local_path.clone(),
+                        })
+                        .collect();
+                    self.cfg.last_index = self.current_index;
                     self.cfg.save();
                     self.sync_smtc_metadata();
                     self.sync_smtc_playback();
+                    self.sync_discord();
                     let tag = if from_cache { "кэш" } else { "поток" };
                     self.set_status(format!("{tag} • {} — {}", track.artists, track.title), false);
                 }
@@ -1165,6 +1320,11 @@ impl NativeApp {
         }
 
         if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
+            if let Some(outer) = ctx.input(|i| i.viewport().outer_rect) {
+                self.cfg.window_width = Some(outer.width());
+                self.cfg.window_height = Some(outer.height());
+                self.cfg.save();
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.window_hidden = true;
             // Minimize instead of SW_HIDE so Win32/eframe keeps pumping tray & media-key events cleanly
@@ -1334,7 +1494,7 @@ impl NativeApp {
             .exact_width(240.0)
             .frame(
                 Frame::new()
-                    .fill(BG_SIDEBAR)
+                    .fill(self.bg_sidebar())
                     .inner_margin(Margin::symmetric(16, 20)),
             )
             .show(ctx, |ui| {
@@ -1580,6 +1740,7 @@ impl NativeApp {
         let mut do_open_queue = false;
         let mut do_open_lyrics = false;
         let mut do_toggle_mute = false;
+        let mut do_add_to_playlist: Option<(u64, TrackItem)> = None;
         let mut new_volume: Option<f32> = None;
         let mut seek_target: Option<Duration> = None;
 
@@ -1793,6 +1954,57 @@ impl NativeApp {
                         do_open_queue = true;
                     }
 
+                    // ⋮ menu button on My Wave (left-click only, no right-click menu)
+                    let m_r = Rect::from_center_size(pos2(q_r.right() + 26.0, row_cy), Vec2::splat(36.0));
+                    let m_resp = ui.interact(m_r, ui.id().with("wave_more"), Sense::click());
+                    if m_resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    ui.painter().circle_filled(
+                        m_r.center(),
+                        18.0,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, if m_resp.hovered() { 32 } else { 16 }),
+                    );
+                    icons::paint(ui.painter(), m_r.shrink(10.0), Icon::More, Color32::WHITE);
+                    let wave_popup_id = ui.make_persistent_id("wave_track_menu_popup");
+                    if m_resp.clicked() {
+                        ui.memory_mut(|mem| mem.toggle_popup(wave_popup_id));
+                    }
+                    let playlists_snap = self.playlists.clone();
+                    let wave_track_snap = t.clone();
+                    let wave_liked = is_liked;
+                    egui::popup::popup_below_widget(
+                        ui,
+                        wave_popup_id,
+                        &m_resp,
+                        egui::PopupCloseBehavior::CloseOnClickOutside,
+                        |ui| {
+                            ui.set_min_width(184.0);
+                            if menu_row_btn(ui, if wave_liked { "Убрать из коллекции" } else { "В коллекцию" }) {
+                                do_like = Some(wave_track_snap.id.clone());
+                                ui.memory_mut(|mem| mem.close_popup());
+                            }
+                            if !playlists_snap.is_empty() && wave_track_snap.local_path.is_none() {
+                                ui.add_space(2.0);
+                                ui.painter().line_segment(
+                                    [
+                                        pos2(ui.available_rect_before_wrap().left() + 6.0, ui.cursor().top()),
+                                        pos2(ui.available_rect_before_wrap().right() - 6.0, ui.cursor().top()),
+                                    ],
+                                    Stroke::new(1.0_f32, HAIRLINE),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(RichText::new("  В плейлист").size(11.0).color(TEXT_MUTED));
+                                for pl in &playlists_snap {
+                                    if menu_row_btn(ui, &pl.title) {
+                                        do_add_to_playlist = Some((pl.kind, wave_track_snap.clone()));
+                                        ui.memory_mut(|mem| mem.close_popup());
+                                    }
+                                }
+                            }
+                        },
+                    );
+
                     y += pill_h + 18.0;
 
                     // Centered main transport row: [Prev]  (yellow Play/Pause)  [Next]
@@ -1955,6 +2167,9 @@ impl NativeApp {
         }
         if let Some(id) = do_like {
             self.toggle_like(id);
+        }
+        if let Some((kind, track)) = do_add_to_playlist {
+            self.add_track_to_playlist(kind, &track);
         }
         if do_refresh {
             self.load_wave(false, true);
@@ -2228,14 +2443,16 @@ impl NativeApp {
 
                         for (idx, t) in queue.iter().enumerate() {
                             let cover_url = t.cover_url("100x100");
-                            if let Some(ref url) = cover_url {
-                                self.ensure_cover(url);
-                            }
                             let is_cur = cur_idx == Some(idx);
                             let is_liked = self.liked_ids.contains(&t.id);
                             let tex = cover_url.as_ref().and_then(|u| self.covers.get(u));
-                            let (clicked, liked_clicked) =
-                                draw_track_row(ui, t, tex, is_cur, is_liked, ui.available_width() - 18.0);
+                            let (clicked, liked_clicked, _, q_row_resp) =
+                                draw_track_row_ctx(ui, t, tex, is_cur, is_liked, ui.available_width() - 18.0);
+                            if ui.is_rect_visible(q_row_resp.rect) {
+                                if let Some(ref url) = cover_url {
+                                    self.ensure_cover(url);
+                                }
+                            }
                             if clicked {
                                 play_idx = Some(idx);
                             }
@@ -2255,6 +2472,155 @@ impl NativeApp {
         }
     }
 
+    fn bg_root(&self) -> Color32 {
+        match self.cfg.theme {
+            AppTheme::Graphite => BG_ROOT,
+            AppTheme::Oled => Color32::BLACK,
+        }
+    }
+
+    fn bg_sidebar(&self) -> Color32 {
+        match self.cfg.theme {
+            AppTheme::Graphite => BG_SIDEBAR,
+            AppTheme::Oled => Color32::BLACK,
+        }
+    }
+
+    fn bg_bar(&self) -> Color32 {
+        match self.cfg.theme {
+            AppTheme::Graphite => BG_BAR,
+            AppTheme::Oled => Color32::from_rgb(0x05, 0x05, 0x06),
+        }
+    }
+
+    fn bg_card(&self) -> Color32 {
+        match self.cfg.theme {
+            AppTheme::Graphite => BG_CARD,
+            AppTheme::Oled => Color32::from_rgb(0x0E, 0x0E, 0x11),
+        }
+    }
+
+    fn apply_selected_theme(&self, ctx: &egui::Context) {
+        let mut visuals = egui::Visuals::dark();
+        visuals.window_fill = self.bg_root();
+        visuals.panel_fill = self.bg_sidebar();
+        visuals.widgets.inactive.bg_fill = self.bg_card();
+        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(0x3A, 0x3A, 0x46));
+        visuals.widgets.hovered.bg_fill = BG_HOVER;
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(0x55, 0x55, 0x66));
+        visuals.selection.bg_fill = ACCENT;
+        visuals.selection.stroke = Stroke::new(1.0_f32, Color32::BLACK);
+        ctx.set_visuals(visuals);
+    }
+
+    fn draw_settings_extra(&mut self, ui: &mut egui::Ui, card_w: f32) {
+        ui.add_space(14.0);
+        let card_bg = self.bg_card();
+        Frame::new()
+            .fill(card_bg)
+            .corner_radius(CornerRadius::same(14))
+            .inner_margin(Margin::same(20))
+            .show(ui, |ui| {
+                ui.set_width(card_w);
+                ui.label(RichText::new("Аудио, внешний вид и интеграции").size(16.0).strong().color(TEXT_PRIMARY));
+                ui.add_space(10.0);
+
+                // Output device selector
+                ui.horizontal(|ui| {
+                    ui.label("Устройство вывода:");
+                    let selected_label = self
+                        .cfg
+                        .audio_device
+                        .clone()
+                        .unwrap_or_else(|| "По умолчанию".to_string());
+                    egui::ComboBox::from_id_salt("audio_dev_combo")
+                        .selected_text(truncate_chars(&selected_label, 34))
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_value(&mut self.cfg.audio_device, None, "По умолчанию")
+                                .clicked()
+                            {
+                                self.audio.set_device(None);
+                                self.cfg.save();
+                            }
+                            for dev in self.output_devices.clone() {
+                                if ui
+                                    .selectable_value(
+                                        &mut self.cfg.audio_device,
+                                        Some(dev.clone()),
+                                        truncate_chars(&dev, 40),
+                                    )
+                                    .clicked()
+                                {
+                                    self.audio.set_device(Some(dev));
+                                    self.cfg.save();
+                                }
+                            }
+                        });
+                });
+                ui.add_space(8.0);
+
+                if ui
+                    .checkbox(&mut self.cfg.normalize_audio, "Нормализация громкости (мягкий лимитер)")
+                    .changed()
+                {
+                    self.audio.set_normalize(self.cfg.normalize_audio);
+                    self.cfg.save();
+                }
+
+                if ui
+                    .checkbox(&mut self.cfg.discord_rpc, "Discord Rich Presence")
+                    .changed()
+                {
+                    self.cfg.save();
+                    self.sync_discord();
+                }
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label("Тема:");
+                    if ui
+                        .selectable_label(self.cfg.theme == AppTheme::Graphite, "Графит")
+                        .clicked()
+                    {
+                        self.cfg.theme = AppTheme::Graphite;
+                        self.cfg.save();
+                        self.apply_selected_theme(ui.ctx());
+                    }
+                    if ui
+                        .selectable_label(self.cfg.theme == AppTheme::Oled, "OLED чёрная")
+                        .clicked()
+                    {
+                        self.cfg.theme = AppTheme::Oled;
+                        self.cfg.save();
+                        self.apply_selected_theme(ui.ctx());
+                    }
+                });
+
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Открыть локальные файлы…").clicked() {
+                        self.open_local_files();
+                    }
+                    if ui.button("Проверить обновления").clicked() {
+                        self.check_updates();
+                    }
+                });
+
+                if let Some((ref msg, ref url_opt)) = self.update_status {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(msg).size(12.0).color(TEXT_SECONDARY));
+                        if let Some(u) = url_opt {
+                            if ui.link("Скачать").clicked() {
+                                let _ = open::that_detached(u);
+                            }
+                        }
+                    });
+                }
+            });
+    }
+
     fn draw_list_view(&mut self, ctx: &egui::Context) {
         let mut play_idx: Option<usize> = None;
         let mut like_id: Option<String> = None;
@@ -2265,8 +2631,10 @@ impl NativeApp {
         let mut do_add_to_playlist: Option<(u64, TrackItem)> = None;
         let mut eq_changed = false;
 
+        let root_bg = self.bg_root();
+        let card_bg = self.bg_card();
         egui::CentralPanel::default()
-            .frame(Frame::new().fill(BG_ROOT).inner_margin(Margin::symmetric(28, 22)))
+            .frame(Frame::new().fill(root_bg).inner_margin(Margin::symmetric(28, 22)))
             .show(ctx, |ui| {
                 // Clean header bar
                 ui.horizontal(|ui| {
@@ -2326,111 +2694,254 @@ impl NativeApp {
                     if let Some(acc) = self.account.clone() {
                         let cache_mb = self.cache.total_bytes() as f64 / (1024.0 * 1024.0);
                         let cache_count = self.cache.file_count();
-                        Frame::new()
-                            .fill(BG_CARD)
-                            .corner_radius(CornerRadius::same(14))
-                            .inner_margin(Margin::same(24))
-                            .show(ui, |ui| {
-                                ui.set_max_width(480.0);
-                                ui.label(RichText::new(&acc.display_name).size(22.0).strong().color(Color32::WHITE));
-                                ui.add_space(4.0);
-                                ui.label(RichText::new(format!("Логин: {}", acc.login)).color(TEXT_MUTED));
-                                ui.label(RichText::new(format!("UID: {}", acc.uid)).color(TEXT_MUTED));
-                                ui.label(
-                                    RichText::new(if acc.has_plus {
-                                        "Подписка Плюс: активна"
-                                    } else {
-                                        "Подписка Плюс: нет"
-                                    })
-                                    .color(if acc.has_plus {
-                                        Color32::from_rgb(0xB8, 0x8C, 0xFF)
-                                    } else {
-                                        TEXT_MUTED
-                                    }),
-                                );
-                                ui.add_space(16.0);
-                                ui.separator();
-                                ui.add_space(12.0);
-                                ui.label(RichText::new("Кэш треков (лимит 500 МБ)").strong().color(TEXT_PRIMARY));
-                                ui.label(
-                                    RichText::new(format!(
-                                        "Файлов: {cache_count}  •  Занято: {cache_mb:.1} МБ"
-                                    ))
-                                    .color(TEXT_MUTED),
-                                );
-                                ui.add_space(12.0);
-                                ui.horizontal(|ui| {
-                                    let c_btn = egui::Button::new("Очистить кэш")
-                                        .fill(BG_HOVER)
-                                        .corner_radius(CornerRadius::same(16))
-                                        .min_size(Vec2::new(130.0, 34.0));
-                                    if ui.add(c_btn).clicked() {
-                                        do_clear_cache = true;
-                                    }
-                                    let o_btn = egui::Button::new(
-                                        RichText::new("Выйти").color(Color32::from_rgb(0xFF, 0x7A, 0x7A)),
-                                    )
-                                    .fill(BG_HOVER)
-                                    .corner_radius(CornerRadius::same(16))
-                                    .min_size(Vec2::new(100.0, 34.0));
-                                    if ui.add(o_btn).clicked() {
-                                        do_logout = true;
-                                    }
-                                });
-                            });
+                        let card_w = (ui.available_width() - 24.0).clamp(420.0, 620.0);
 
-                        ui.add_space(16.0);
-                        // 10-band Equalizer card
-                        Frame::new()
-                            .fill(BG_CARD)
-                            .corner_radius(CornerRadius::same(14))
-                            .inner_margin(Margin::same(24))
+                        egui::ScrollArea::vertical()
+                            .id_salt("settings_scroll")
+                            .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                ui.set_max_width(640.0);
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new("Эквалайзер (10 полос)")
-                                            .size(16.0)
-                                            .strong()
-                                            .color(TEXT_PRIMARY),
-                                    );
-                                    if ui.checkbox(&mut self.cfg.eq_enabled, "Включить").changed() {
-                                        eq_changed = true;
-                                    }
-                                });
-                                ui.add_space(8.0);
-                                ui.horizontal(|ui| {
-                                    for (name, preset) in EQ_PRESETS {
-                                        if ui.small_button(name).clicked() {
-                                            self.cfg.eq_bands = preset;
-                                            self.cfg.eq_enabled = true;
-                                            eq_changed = true;
-                                        }
-                                    }
-                                });
-                                ui.add_space(12.0);
-                                ui.horizontal(|ui| {
-                                    for i in 0..10 {
-                                        ui.vertical_centered(|ui| {
-                                            let slider = egui::Slider::new(&mut self.cfg.eq_bands[i], -12.0..=12.0)
-                                                .vertical()
-                                                .show_value(false);
-                                            if ui.add_sized([46.0, 120.0], slider).changed() {
+                                Frame::new()
+                                    .fill(card_bg)
+                                    .corner_radius(CornerRadius::same(14))
+                                    .inner_margin(Margin::same(20))
+                                    .show(ui, |ui| {
+                                        ui.set_width(card_w);
+                                        ui.label(
+                                            RichText::new(&acc.display_name)
+                                                .size(20.0)
+                                                .strong()
+                                                .color(Color32::WHITE),
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            RichText::new(format!("Логин: {}", acc.login))
+                                                .color(TEXT_MUTED),
+                                        );
+                                        ui.label(
+                                            RichText::new(format!("UID: {}", acc.uid))
+                                                .color(TEXT_MUTED),
+                                        );
+                                        ui.label(
+                                            RichText::new(if acc.has_plus {
+                                                "Подписка Плюс: активна"
+                                            } else {
+                                                "Подписка Плюс: нет"
+                                            })
+                                            .color(if acc.has_plus {
+                                                Color32::from_rgb(0xB8, 0x8C, 0xFF)
+                                            } else {
+                                                TEXT_MUTED
+                                            }),
+                                        );
+                                        ui.add_space(12.0);
+                                        ui.separator();
+                                        ui.add_space(10.0);
+                                        ui.label(
+                                            RichText::new("Кэш треков (лимит 500 МБ)")
+                                                .strong()
+                                                .color(TEXT_PRIMARY),
+                                        );
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Файлов: {cache_count}  •  Занято: {cache_mb:.1} МБ"
+                                            ))
+                                            .color(TEXT_MUTED),
+                                        );
+                                        ui.add_space(10.0);
+                                        ui.horizontal(|ui| {
+                                            let c_btn = egui::Button::new("Очистить кэш")
+                                                .fill(BG_HOVER)
+                                                .corner_radius(CornerRadius::same(16))
+                                                .min_size(Vec2::new(130.0, 32.0));
+                                            if ui.add(c_btn).clicked() {
+                                                do_clear_cache = true;
+                                            }
+                                            let o_btn = egui::Button::new(
+                                                RichText::new("Выйти")
+                                                    .color(Color32::from_rgb(0xFF, 0x7A, 0x7A)),
+                                            )
+                                            .fill(BG_HOVER)
+                                            .corner_radius(CornerRadius::same(16))
+                                            .min_size(Vec2::new(100.0, 32.0));
+                                            if ui.add(o_btn).clicked() {
+                                                do_logout = true;
+                                            }
+                                        });
+                                    });
+
+                                ui.add_space(14.0);
+
+                                // Custom-painted 10-band Equalizer card
+                                Frame::new()
+                                    .fill(card_bg)
+                                    .corner_radius(CornerRadius::same(14))
+                                    .inner_margin(Margin::same(20))
+                                    .show(ui, |ui| {
+                                        ui.set_width(card_w);
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new("Эквалайзер (10 полос)")
+                                                    .size(16.0)
+                                                    .strong()
+                                                    .color(TEXT_PRIMARY),
+                                            );
+                                            ui.add_space(12.0);
+                                            if ui
+                                                .checkbox(&mut self.cfg.eq_enabled, "Включить")
+                                                .changed()
+                                            {
                                                 eq_changed = true;
                                             }
-                                            ui.label(
-                                                RichText::new(format!("{:+.0}", self.cfg.eq_bands[i]))
-                                                    .size(10.5)
-                                                    .color(TEXT_MUTED),
-                                            );
-                                            ui.label(
-                                                RichText::new(EQ_LABELS[i])
-                                                    .size(11.0)
-                                                    .color(TEXT_SECONDARY),
-                                            );
                                         });
-                                    }
-                                });
+                                        ui.add_space(10.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            for (name, preset) in EQ_PRESETS {
+                                                let active = self.cfg.eq_enabled
+                                                    && self
+                                                        .cfg
+                                                        .eq_bands
+                                                        .iter()
+                                                        .zip(preset.iter())
+                                                        .all(|(a, b)| (a - b).abs() < 0.1);
+                                                let btn = egui::Button::new(
+                                                    RichText::new(name).size(12.0).color(
+                                                        if active {
+                                                            Color32::BLACK
+                                                        } else {
+                                                            TEXT_SECONDARY
+                                                        },
+                                                    ),
+                                                )
+                                                .fill(if active { ACCENT } else { BG_HOVER })
+                                                .corner_radius(CornerRadius::same(12))
+                                                .min_size(Vec2::new(58.0, 26.0));
+                                                if ui.add(btn).clicked() {
+                                                    self.cfg.eq_bands = preset;
+                                                    self.cfg.eq_enabled = true;
+                                                    eq_changed = true;
+                                                }
+                                            }
+                                        });
+                                        ui.add_space(14.0);
+
+                                        let grid_h = 156.0_f32;
+                                        let (eq_rect, _) = ui.allocate_exact_size(
+                                            Vec2::new(card_w, grid_h),
+                                            Sense::hover(),
+                                        );
+                                        let col_w = eq_rect.width() / 10.0;
+                                        let tr_top = eq_rect.top() + 20.0;
+                                        let tr_bot = eq_rect.bottom() - 24.0;
+                                        let tr_mid = (tr_top + tr_bot) * 0.5;
+                                        let tr_h = tr_bot - tr_top;
+
+                                        ui.painter().line_segment(
+                                            [
+                                                pos2(eq_rect.left() + 8.0, tr_mid),
+                                                pos2(eq_rect.right() - 8.0, tr_mid),
+                                            ],
+                                            Stroke::new(1.0_f32, Color32::from_rgb(0x2C, 0x2C, 0x35)),
+                                        );
+
+                                        for i in 0..10 {
+                                            let cx = eq_rect.left() + col_w * (i as f32 + 0.5);
+                                            let val = self.cfg.eq_bands[i].clamp(-12.0, 12.0);
+                                            let norm = (val + 12.0) / 24.0;
+                                            let knob_y = tr_bot - norm * tr_h;
+
+                                            let tr = Rect::from_center_size(
+                                                pos2(cx, tr_mid),
+                                                Vec2::new(4.0, tr_h),
+                                            );
+                                            let hit = Rect::from_center_size(
+                                                pos2(cx, tr_mid),
+                                                Vec2::new((col_w - 6.0).max(20.0), tr_h + 16.0),
+                                            );
+                                            let resp = ui.interact(
+                                                hit,
+                                                ui.id().with(("eq_band", i)),
+                                                Sense::click_and_drag(),
+                                            );
+                                            if resp.hovered() || resp.dragged() {
+                                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                            }
+                                            if resp.clicked() || resp.dragged() {
+                                                if let Some(p) = resp.interact_pointer_pos() {
+                                                    let ratio = ((tr_bot - p.y) / tr_h).clamp(0.0, 1.0);
+                                                    let new_db = (ratio * 24.0 - 12.0).round();
+                                                    if (new_db - self.cfg.eq_bands[i]).abs() >= 0.5 {
+                                                        self.cfg.eq_bands[i] = new_db;
+                                                        self.cfg.eq_enabled = true;
+                                                        eq_changed = true;
+                                                    }
+                                                }
+                                            }
+
+                                            ui.painter().text(
+                                                pos2(cx, eq_rect.top() + 8.0),
+                                                Align2::CENTER_CENTER,
+                                                format!("{:+.0}", val),
+                                                FontId::proportional(10.5),
+                                                if self.cfg.eq_enabled && val.abs() >= 0.5 {
+                                                    ACCENT
+                                                } else {
+                                                    TEXT_MUTED
+                                                },
+                                            );
+
+                                            ui.painter().rect_filled(
+                                                tr,
+                                                CornerRadius::same(2),
+                                                BG_HOVER,
+                                            );
+
+                                            let (y0, y1) = if knob_y <= tr_mid {
+                                                (knob_y, tr_mid)
+                                            } else {
+                                                (tr_mid, knob_y)
+                                            };
+                                            if (y1 - y0) > 1.0 {
+                                                let fill = Rect::from_min_max(
+                                                    pos2(cx - 2.0, y0),
+                                                    pos2(cx + 2.0, y1),
+                                                );
+                                                ui.painter().rect_filled(
+                                                    fill,
+                                                    CornerRadius::same(2),
+                                                    if self.cfg.eq_enabled {
+                                                        ACCENT
+                                                    } else {
+                                                        TEXT_MUTED
+                                                    },
+                                                );
+                                            }
+
+                                            ui.painter().circle_filled(
+                                                pos2(cx, knob_y),
+                                                if resp.hovered() || resp.dragged() {
+                                                    6.5
+                                                } else {
+                                                    5.0
+                                                },
+                                                if self.cfg.eq_enabled {
+                                                    Color32::WHITE
+                                                } else {
+                                                    TEXT_SECONDARY
+                                                },
+                                            );
+
+                                            ui.painter().text(
+                                                pos2(cx, eq_rect.bottom() - 8.0),
+                                                Align2::CENTER_CENTER,
+                                                EQ_LABELS[i],
+                                                FontId::proportional(11.0),
+                                                TEXT_SECONDARY,
+                                            );
+                                        }
+                                    });
+
+                                self.draw_settings_extra(ui, card_w);
+                                ui.add_space(20.0);
                             });
                     }
                     if eq_changed {
@@ -2482,31 +2993,118 @@ impl NativeApp {
                 let current_id = self.current_track.as_ref().map(|t| t.id.clone());
                 let playlists_snap = self.playlists.clone();
                 let row_w = ui.available_width() - 12.0;
+                let mut open_artist: Option<ArtistItem> = None;
+                let mut open_album: Option<AlbumItem> = None;
+
                 egui::ScrollArea::vertical().show(ui, |ui| {
+                    if self.active_tab == Tab::Search && (!self.search_artists.is_empty() || !self.search_albums.is_empty()) {
+                        if !self.search_artists.is_empty() {
+                            ui.label(RichText::new("Исполнители").size(12.5).color(TEXT_MUTED));
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                for a in self.search_artists.clone() {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(RichText::new(&a.name).size(12.5))
+                                                .fill(BG_CARD)
+                                                .corner_radius(CornerRadius::same(14)),
+                                        )
+                                        .clicked()
+                                    {
+                                        open_artist = Some(a);
+                                    }
+                                }
+                            });
+                            ui.add_space(10.0);
+                        }
+                        if !self.search_albums.is_empty() {
+                            ui.label(RichText::new("Альбомы").size(12.5).color(TEXT_MUTED));
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                for al in self.search_albums.clone() {
+                                    let label = if let Some(y) = al.year {
+                                        format!("{} ({y})", truncate_chars(&al.title, 22))
+                                    } else {
+                                        truncate_chars(&al.title, 26)
+                                    };
+                                    if ui
+                                        .add(
+                                            egui::Button::new(RichText::new(label).size(12.0))
+                                                .fill(BG_CARD)
+                                                .corner_radius(CornerRadius::same(12)),
+                                        )
+                                        .clicked()
+                                    {
+                                        open_album = Some(al);
+                                    }
+                                }
+                            });
+                            ui.add_space(12.0);
+                        }
+                    }
+
                     for (idx, t) in tracks.iter().enumerate() {
                         let cover_url = t.cover_url("100x100");
-                        if let Some(ref url) = cover_url {
-                            self.ensure_cover(url);
-                        }
                         let is_current = current_id.as_deref() == Some(t.id.as_str());
                         let is_liked = self.liked_ids.contains(&t.id);
                         let tex = cover_url.as_ref().and_then(|u| self.covers.get(u));
-                        let (clicked, liked_clicked) =
-                            draw_track_row(ui, t, tex, is_current, is_liked, row_w);
+                        let (clicked, liked_clicked, menu_resp, _row_resp) =
+                            draw_track_row_ctx(ui, t, tex, is_current, is_liked, row_w);
+                        if ui.is_rect_visible(_row_resp.rect) {
+                            if let Some(ref url) = cover_url {
+                                self.ensure_cover(url);
+                            }
+                        }
                         if clicked {
                             play_idx = Some(idx);
                         }
                         if liked_clicked {
                             like_id = Some(t.id.clone());
                         }
-                        if !playlists_snap.is_empty() {
-                            let row_id = ui.id().with(("pl_ctx", &t.id, idx));
-                            let ctx_rect = ui.min_rect();
-                            let _ = (row_id, ctx_rect);
+                        if menu_resp.clicked() {
+                            let popup_id = ui.make_persistent_id(("track_menu_popup", &t.id, idx));
+                            ui.memory_mut(|mem| mem.toggle_popup(popup_id));
                         }
+                        let popup_id = ui.make_persistent_id(("track_menu_popup", &t.id, idx));
+                        egui::popup::popup_below_widget(
+                            ui,
+                            popup_id,
+                            &menu_resp,
+                            egui::PopupCloseBehavior::CloseOnClickOutside,
+                            |ui| {
+                                ui.set_min_width(184.0);
+                                if menu_row_btn(ui, if is_liked { "Убрать из коллекции" } else { "В коллекцию" }) {
+                                    like_id = Some(t.id.clone());
+                                    ui.memory_mut(|mem| mem.close_popup());
+                                }
+                                if !playlists_snap.is_empty() && t.local_path.is_none() {
+                                    ui.add_space(2.0);
+                                    ui.painter().line_segment(
+                                        [
+                                            pos2(ui.available_rect_before_wrap().left() + 6.0, ui.cursor().top()),
+                                            pos2(ui.available_rect_before_wrap().right() - 6.0, ui.cursor().top()),
+                                        ],
+                                        Stroke::new(1.0_f32, HAIRLINE),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.label(RichText::new("  В плейлист").size(11.0).color(TEXT_MUTED));
+                                    for pl in &playlists_snap {
+                                        if menu_row_btn(ui, &pl.title) {
+                                            do_add_to_playlist = Some((pl.kind, t.clone()));
+                                            ui.memory_mut(|mem| mem.close_popup());
+                                        }
+                                    }
+                                }
+                            },
+                        );
                     }
                 });
-                let _ = &mut do_add_to_playlist;
+                if let Some(a) = open_artist {
+                    self.load_artist(a);
+                }
+                if let Some(al) = open_album {
+                    self.load_album(al);
+                }
             });
 
         if do_search {
@@ -2574,11 +3172,12 @@ impl NativeApp {
         let mut do_toggle_mute = false;
         let mut new_volume: Option<f32> = None;
 
+        let bar_bg = self.bg_bar();
         egui::TopBottomPanel::bottom("player_bar")
             .exact_height(76.0)
             .frame(
                 Frame::new()
-                    .fill(BG_BAR)
+                    .fill(bar_bg)
                     .inner_margin(Margin::symmetric(20, 10)),
             )
             .show(ctx, |ui| {
@@ -2591,8 +3190,8 @@ impl NativeApp {
                     ],
                     Stroke::new(1.0_f32, HAIRLINE),
                 );
-                let left_w = (full_rect.width() * 0.28).clamp(200.0, 320.0);
-                let right_w = (full_rect.width() * 0.28).clamp(240.0, 320.0);
+                let left_w = (full_rect.width() * 0.24).clamp(150.0, 290.0);
+                let right_w = (full_rect.width() * 0.30).clamp(210.0, 300.0);
                 let center_rect = Rect::from_min_max(
                     pos2(full_rect.left() + left_w, full_rect.top()),
                     pos2(full_rect.right() - right_w, full_rect.bottom()),
@@ -2755,9 +3354,9 @@ impl NativeApp {
                     TEXT_MUTED,
                 );
 
-                // --- RIGHT: Like + Lyrics + Queue + Mute + custom sleek volume bar ---
+                // --- RIGHT: Shuffle + Repeat + Like + Lyrics + Queue + Mute + custom sleek volume bar ---
                 let ry = full_rect.center().y;
-                let vol_w = 84.0;
+                let vol_w = if right_w < 245.0 { 62.0 } else { 84.0 };
                 let pct_x = full_rect.right();
                 let vol_tr = Rect::from_min_max(
                     pos2(pct_x - 36.0 - vol_w, ry - 2.0),
@@ -2820,15 +3419,15 @@ impl NativeApp {
                 }
 
                 // Queue / Lyrics / Like buttons
-                let q_rect = Rect::from_center_size(pos2(mute_rect.left() - 24.0, ry), Vec2::splat(28.0));
+                let q_rect = Rect::from_center_size(pos2(mute_rect.left() - 24.0, ry), Vec2::splat(26.0));
                 let q_resp = ui.interact(q_rect, ui.id().with("bar_q"), Sense::click());
                 if q_resp.hovered() {
                     ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                    ui.painter().circle_filled(q_rect.center(), 14.0, BG_HOVER);
+                    ui.painter().circle_filled(q_rect.center(), 13.0, BG_HOVER);
                 }
                 icons::paint(
                     ui.painter(),
-                    q_rect.shrink(6.0),
+                    q_rect.shrink(5.5),
                     Icon::Queue,
                     if self.active_tab == Tab::Queue { ACCENT } else { TEXT_MUTED },
                 );
@@ -2836,15 +3435,15 @@ impl NativeApp {
                     do_toggle_queue = true;
                 }
 
-                let l_rect = Rect::from_center_size(pos2(q_rect.left() - 18.0, ry), Vec2::splat(28.0));
+                let l_rect = Rect::from_center_size(pos2(q_rect.left() - 16.0, ry), Vec2::splat(26.0));
                 let l_resp = ui.interact(l_rect, ui.id().with("bar_lyrics"), Sense::click());
                 if l_resp.hovered() {
                     ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                    ui.painter().circle_filled(l_rect.center(), 14.0, BG_HOVER);
+                    ui.painter().circle_filled(l_rect.center(), 13.0, BG_HOVER);
                 }
                 icons::paint(
                     ui.painter(),
-                    l_rect.shrink(6.0),
+                    l_rect.shrink(5.5),
                     Icon::Lyrics,
                     if self.active_tab == Tab::Lyrics { ACCENT } else { TEXT_MUTED },
                 );
@@ -2853,21 +3452,68 @@ impl NativeApp {
                 }
 
                 if let Some(ref t) = cur_track {
-                    let h_rect = Rect::from_center_size(pos2(l_rect.left() - 18.0, ry), Vec2::splat(28.0));
+                    let h_rect = Rect::from_center_size(pos2(l_rect.left() - 16.0, ry), Vec2::splat(26.0));
                     let h_resp = ui.interact(h_rect, ui.id().with("bar_heart"), Sense::click());
                     if h_resp.hovered() {
                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                        ui.painter().circle_filled(h_rect.center(), 14.0, BG_HOVER);
+                        ui.painter().circle_filled(h_rect.center(), 13.0, BG_HOVER);
                     }
                     icons::paint(
                         ui.painter(),
-                        h_rect.shrink(6.0),
+                        h_rect.shrink(5.5),
                         if is_liked { Icon::HeartFilled } else { Icon::Heart },
                         if is_liked { ACCENT } else { TEXT_MUTED },
                     );
                     if h_resp.clicked() {
                         do_like = Some(t.id.clone());
                     }
+                }
+
+                // Shuffle & Repeat vector icons with tooltips
+                let sh_rect = Rect::from_center_size(pos2(cx - 78.0, btn_y), Vec2::splat(26.0));
+                let sh_resp = ui
+                    .interact(sh_rect, ui.id().with("bar_shuffle"), Sense::click())
+                    .on_hover_text(if self.cfg.shuffle {
+                        "Перемешивание: вкл"
+                    } else {
+                        "Перемешивание: выкл"
+                    });
+                if sh_resp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    ui.painter().circle_filled(sh_rect.center(), 13.0, BG_HOVER);
+                }
+                icons::paint(
+                    ui.painter(),
+                    sh_rect.shrink(6.0),
+                    Icon::ShuffleCross,
+                    if self.cfg.shuffle { ACCENT } else { TEXT_MUTED },
+                );
+                if sh_resp.clicked() {
+                    self.cfg.shuffle = !self.cfg.shuffle;
+                    self.cfg.save();
+                }
+
+                let (rp_icon, rp_col, rp_tip) = match self.cfg.repeat_mode {
+                    RepeatMode::Off => (Icon::Repeat, TEXT_MUTED, "Повтор: выкл"),
+                    RepeatMode::All => (Icon::Repeat, ACCENT, "Повтор: вся очередь"),
+                    RepeatMode::One => (Icon::RepeatOne, ACCENT, "Повтор: один трек"),
+                };
+                let rp_rect = Rect::from_center_size(pos2(cx + 78.0, btn_y), Vec2::splat(26.0));
+                let rp_resp = ui
+                    .interact(rp_rect, ui.id().with("bar_repeat"), Sense::click())
+                    .on_hover_text(rp_tip);
+                if rp_resp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    ui.painter().circle_filled(rp_rect.center(), 13.0, BG_HOVER);
+                }
+                icons::paint(ui.painter(), rp_rect.shrink(6.0), rp_icon, rp_col);
+                if rp_resp.clicked() {
+                    self.cfg.repeat_mode = match self.cfg.repeat_mode {
+                        RepeatMode::Off => RepeatMode::All,
+                        RepeatMode::All => RepeatMode::One,
+                        RepeatMode::One => RepeatMode::Off,
+                    };
+                    self.cfg.save();
                 }
             });
 
@@ -3039,6 +3685,23 @@ fn circle_icon_btn(ui: &mut egui::Ui, size: f32, icon: Icon, filled: bool, color
     resp.clicked()
 }
 
+fn menu_row_btn(ui: &mut egui::Ui, label: &str) -> bool {
+    let w = ui.available_width().max(168.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        ui.painter().rect_filled(rect, CornerRadius::same(6), BG_HOVER);
+    }
+    ui.painter().text(
+        pos2(rect.left() + 10.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        truncate_chars(label, 24),
+        FontId::proportional(13.0),
+        if resp.hovered() { Color32::WHITE } else { TEXT_PRIMARY },
+    );
+    resp.clicked()
+}
+
 fn draw_track_row(
     ui: &mut egui::Ui,
     t: &TrackItem,
@@ -3047,10 +3710,38 @@ fn draw_track_row(
     is_liked: bool,
     width: f32,
 ) -> (bool, bool) {
-    let (rect, row_resp) = ui.allocate_exact_size(Vec2::new(width.max(200.0), 54.0), Sense::click());
+    let (clicked, liked, _, _) = draw_track_row_ctx(ui, t, cover_tex, is_current, is_liked, width);
+    (clicked, liked)
+}
+
+fn draw_track_row_ctx(
+    ui: &mut egui::Ui,
+    t: &TrackItem,
+    cover_tex: Option<&TextureHandle>,
+    is_current: bool,
+    is_liked: bool,
+    width: f32,
+) -> (bool, bool, egui::Response, egui::Response) {
+    let total_w = width.max(220.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(total_w, 54.0), Sense::hover());
+
+    let more_rect = Rect::from_center_size(pos2(rect.right() - 104.0, rect.center().y), Vec2::splat(28.0));
+    let heart_rect = Rect::from_center_size(pos2(rect.right() - 72.0, rect.center().y), Vec2::splat(28.0));
+    let play_rect = Rect::from_min_max(rect.min, pos2(more_rect.left() - 4.0, rect.bottom()));
+
+    // Non-overlapping hitboxes so heart & ⋮ ALWAYS receive clicks cleanly!
+    let row_resp = ui.interact(play_rect, ui.id().with(("row_play", &t.id, rect.top() as i32)), Sense::click());
+    let more_resp = ui.interact(more_rect, ui.id().with(("row_more", &t.id, rect.top() as i32)), Sense::click());
+    let heart_resp = ui.interact(heart_rect, ui.id().with(("row_like", &t.id, rect.top() as i32)), Sense::click());
+
+    let any_hover = row_resp.hovered() || more_resp.hovered() || heart_resp.hovered();
+    if any_hover {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+
     let bg = if is_current {
         Color32::from_rgba_unmultiplied(255, 255, 255, 22)
-    } else if row_resp.hovered() {
+    } else if any_hover {
         Color32::from_rgba_unmultiplied(255, 255, 255, 14)
     } else {
         Color32::TRANSPARENT
@@ -3086,7 +3777,7 @@ fn draw_track_row(
     }
 
     let text_x = cover_rect.right() + 12.0;
-    let max_chars = (((rect.width() - 160.0) / 7.5).max(16.0)) as usize;
+    let max_chars = (((more_rect.left() - text_x - 8.0) / 7.2).max(12.0)) as usize;
     ui.painter().text(
         pos2(text_x, rect.center().y - 8.0),
         Align2::LEFT_CENTER,
@@ -3102,12 +3793,16 @@ fn draw_track_row(
         TEXT_MUTED,
     );
 
-    // Right: like + duration
-    let heart_rect = Rect::from_center_size(pos2(rect.right() - 72.0, rect.center().y), Vec2::splat(28.0));
-    let heart_resp = ui.interact(heart_rect, ui.id().with(("like", &t.id)), Sense::click());
-    if heart_resp.hovered() || row_resp.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    if more_resp.hovered() {
+        ui.painter().circle_filled(more_rect.center(), 14.0, BG_HOVER);
     }
+    icons::paint(
+        ui.painter(),
+        more_rect.shrink(6.0),
+        Icon::More,
+        if more_resp.hovered() { Color32::WHITE } else { TEXT_SECONDARY },
+    );
+
     let heart_col = if is_liked {
         ACCENT
     } else if heart_resp.hovered() {
@@ -3115,6 +3810,9 @@ fn draw_track_row(
     } else {
         TEXT_MUTED
     };
+    if heart_resp.hovered() {
+        ui.painter().circle_filled(heart_rect.center(), 14.0, BG_HOVER);
+    }
     icons::paint(
         ui.painter(),
         heart_rect.shrink(6.0),
@@ -3130,7 +3828,12 @@ fn draw_track_row(
         TEXT_MUTED,
     );
 
-    (row_resp.clicked() && !heart_resp.clicked() && t.available, heart_resp.clicked())
+    (
+        row_resp.clicked() && t.available,
+        heart_resp.clicked(),
+        more_resp,
+        row_resp,
+    )
 }
 
 fn build_smooth_bg_texture(ctx: &egui::Context, base: Color32) -> TextureHandle {
@@ -3327,9 +4030,12 @@ fn kill_other_instances() {
 
 fn main() -> eframe::Result<()> {
     kill_other_instances();
+    let cfg = NativeConfig::load();
+    let win_w = cfg.window_width.unwrap_or(1180.0).max(860.0);
+    let win_h = cfg.window_height.unwrap_or(760.0).max(580.0);
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("RYandexMusic")
-        .with_inner_size([1180.0, 760.0])
+        .with_inner_size([win_w, win_h])
         .with_min_inner_size([860.0, 580.0]);
     if let Some(icon) = load_window_icon() {
         viewport = viewport.with_icon(icon);

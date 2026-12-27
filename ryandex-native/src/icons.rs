@@ -14,6 +14,10 @@ pub enum Icon {
     Play,
     Pause,
     Shuffle,
+    ShuffleCross,
+    Repeat,
+    RepeatOne,
+    More,
     VolumeHigh,
     VolumeLow,
     VolumeMute,
@@ -149,6 +153,53 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.add(Shape::line(pts, stroke));
             painter.line_segment([tip, pos2(tip.x + s * 0.32, tip.y - s * 0.08)], stroke);
             painter.line_segment([tip, pos2(tip.x + s * 0.05, tip.y - s * 0.32)], stroke);
+        }
+        Icon::ShuffleCross => {
+            // Two crossing diagonal arrows (standard Shuffle icon)
+            painter.line_segment([pos2(c.x - s * 0.68, c.y - s * 0.44), pos2(c.x - s * 0.25, c.y - s * 0.44)], stroke);
+            painter.line_segment([pos2(c.x - s * 0.25, c.y - s * 0.44), pos2(c.x + s * 0.25, c.y + s * 0.44)], stroke);
+            painter.line_segment([pos2(c.x + s * 0.25, c.y + s * 0.44), pos2(c.x + s * 0.68, c.y + s * 0.44)], stroke);
+            painter.line_segment([pos2(c.x - s * 0.68, c.y + s * 0.44), pos2(c.x - s * 0.25, c.y + s * 0.44)], stroke);
+            painter.line_segment([pos2(c.x - s * 0.25, c.y + s * 0.44), pos2(c.x + s * 0.25, c.y - s * 0.44)], stroke);
+            painter.line_segment([pos2(c.x + s * 0.25, c.y - s * 0.44), pos2(c.x + s * 0.68, c.y - s * 0.44)], stroke);
+            // Arrowheads
+            painter.line_segment([pos2(c.x + s * 0.44, c.y - s * 0.66), pos2(c.x + s * 0.68, c.y - s * 0.44)], stroke);
+            painter.line_segment([pos2(c.x + s * 0.44, c.y - s * 0.22), pos2(c.x + s * 0.68, c.y - s * 0.44)], stroke);
+            painter.line_segment([pos2(c.x + s * 0.44, c.y + s * 0.22), pos2(c.x + s * 0.68, c.y + s * 0.44)], stroke);
+            painter.line_segment([pos2(c.x + s * 0.44, c.y + s * 0.66), pos2(c.x + s * 0.68, c.y + s * 0.44)], stroke);
+        }
+        Icon::Repeat | Icon::RepeatOne => {
+            let pts_top = vec![
+                pos2(c.x - s * 0.64, c.y - s * 0.08),
+                pos2(c.x - s * 0.64, c.y - s * 0.42),
+                pos2(c.x + s * 0.56, c.y - s * 0.42),
+            ];
+            let pts_bot = vec![
+                pos2(c.x + s * 0.64, c.y + s * 0.08),
+                pos2(c.x + s * 0.64, c.y + s * 0.42),
+                pos2(c.x - s * 0.56, c.y + s * 0.42),
+            ];
+            painter.add(Shape::line(pts_top, stroke));
+            painter.add(Shape::line(pts_bot, stroke));
+            painter.line_segment([pos2(c.x + s * 0.34, c.y - s * 0.64), pos2(c.x + s * 0.58, c.y - s * 0.42)], stroke);
+            painter.line_segment([pos2(c.x + s * 0.34, c.y - s * 0.20), pos2(c.x + s * 0.58, c.y - s * 0.42)], stroke);
+            painter.line_segment([pos2(c.x - s * 0.34, c.y + s * 0.20), pos2(c.x - s * 0.58, c.y + s * 0.42)], stroke);
+            painter.line_segment([pos2(c.x - s * 0.34, c.y + s * 0.64), pos2(c.x - s * 0.58, c.y + s * 0.42)], stroke);
+            if matches!(icon, Icon::RepeatOne) {
+                painter.text(
+                    c,
+                    eframe::egui::Align2::CENTER_CENTER,
+                    "1",
+                    eframe::egui::FontId::proportional((s * 0.95).max(8.0)),
+                    color,
+                );
+            }
+        }
+        Icon::More => {
+            let r = (s * 0.16).max(1.5);
+            for dy in [-0.52, 0.0, 0.52] {
+                painter.circle_filled(pos2(c.x, c.y + s * dy), r, color);
+            }
         }
         Icon::VolumeHigh | Icon::VolumeLow | Icon::VolumeMute => {
             let poly = vec![
