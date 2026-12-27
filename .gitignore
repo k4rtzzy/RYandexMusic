@@ -1,0 +1,24 @@
+# Rust build artifacts
+target/
+**/target/
+Cargo.lock.bak
+
+# Local binaries & installers (publish these via GitHub Releases, not git)
+*.exe
+*.dll
+*.pdb
+
+# Local user data, configs & secrets
+config.json
+*.log
+.env
+.env.*
+cache/
+webview-data/
+
+# Backups & OS junk
+backup*/
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
