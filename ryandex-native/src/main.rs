@@ -74,6 +74,8 @@ enum WorkerEvent {
     },
     SearchLoaded(SearchResults),
     UpdateCheckDone(updater::UpdateCheckResult),
+    UpdateInstallStarted,
+    UpdateInstallFailed(String),
     WaveLoaded {
         batch: WaveBatch,
         append: bool,
@@ -140,6 +142,8 @@ struct NativeApp {
     // Settings helpers
     output_devices: Vec<String>,
     update_status: Option<(String, Option<String>)>,
+    update_asset_url: Option<String>,
+    update_downloading: bool,
     discord: DiscordRpc,
 
     // Album covers (bounded LRU) & extracted ambient colors
@@ -316,6 +320,8 @@ impl NativeApp {
             wave_loading: false,
             output_devices,
             update_status: None,
+            update_asset_url: None,
+            update_downloading: false,
             discord,
             covers: HashMap::new(),
             cover_order: Vec::new(),
@@ -428,10 +434,32 @@ impl NativeApp {
 
     fn check_updates(&mut self) {
         self.update_status = Some(("Проверка...".to_string(), None));
+        self.update_asset_url = None;
+        self.update_downloading = false;
         let tx = self.tx.clone();
         thread::spawn(move || {
             let res = updater::check_latest_release(env!("CARGO_PKG_VERSION"));
             let _ = tx.send(WorkerEvent::UpdateCheckDone(res));
+        });
+    }
+
+    fn install_update(&mut self) {
+        let Some(asset_url) = self.update_asset_url.clone() else {
+            return;
+        };
+        if self.update_downloading {
+            return;
+        }
+        self.update_downloading = true;
+        self.update_status = Some(("Скачивание и установка обновления…".to_string(), None));
+        let tx = self.tx.clone();
+        thread::spawn(move || match updater::download_and_install_update(&asset_url) {
+            Ok(()) => {
+                let _ = tx.send(WorkerEvent::UpdateInstallStarted);
+            }
+            Err(e) => {
+                let _ = tx.send(WorkerEvent::UpdateInstallFailed(e));
+            }
         });
     }
 
@@ -1167,17 +1195,33 @@ impl NativeApp {
                     }
                 }
                 WorkerEvent::UpdateCheckDone(res) => {
+                    self.update_downloading = false;
                     self.update_status = Some(match res {
                         updater::UpdateCheckResult::UpToDate(tag) => {
+                            self.update_asset_url = None;
                             (format!("Установлена последняя версия ({tag})"), None)
                         }
-                        updater::UpdateCheckResult::UpdateAvailable { tag, url } => {
+                        updater::UpdateCheckResult::UpdateAvailable {
+                            tag,
+                            url,
+                            asset_url,
+                        } => {
+                            self.update_asset_url = asset_url;
                             (format!("Доступно обновление {tag}"), Some(url))
                         }
                         updater::UpdateCheckResult::Error(e) => {
+                            self.update_asset_url = None;
                             (format!("Не удалось проверить: {e}"), None)
                         }
                     });
+                }
+                WorkerEvent::UpdateInstallStarted => {
+                    self.quitting = true;
+                    std::process::exit(0);
+                }
+                WorkerEvent::UpdateInstallFailed(e) => {
+                    self.update_downloading = false;
+                    self.update_status = Some((format!("Ошибка обновления: {e}"), None));
                 }
                 WorkerEvent::WaveLoaded {
                     batch,
@@ -2901,12 +2945,28 @@ impl NativeApp {
                     );
                 });
 
-                if let Some((ref msg, ref url_opt)) = self.update_status {
+                if let Some((ref msg, ref url_opt)) = self.update_status.clone() {
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(msg).size(12.0).color(TEXT_SECONDARY));
+                        if self.update_asset_url.is_some() && !self.update_downloading {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Скачать и установить")
+                                            .size(12.0)
+                                            .color(Color32::BLACK),
+                                    )
+                                    .fill(ACCENT)
+                                    .corner_radius(CornerRadius::same(6)),
+                                )
+                                .clicked()
+                            {
+                                self.install_update();
+                            }
+                        }
                         if let Some(u) = url_opt {
-                            if ui.link("Скачать").clicked() {
+                            if ui.link("GitHub").clicked() {
                                 let _ = open::that_detached(u);
                             }
                         }

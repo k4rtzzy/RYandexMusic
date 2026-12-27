@@ -1,8 +1,24 @@
 use std::env;
+use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
+fn read_native_version() -> String {
+    let cargo_path = PathBuf::from("../ryandex-native/Cargo.toml");
+    println!("cargo:rerun-if-changed={}", cargo_path.display());
+    if let Ok(text) = fs::read_to_string(&cargo_path) {
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("version =") {
+                return rest.trim().trim_matches('"').to_string();
+            }
+        }
+    }
+    "0.5.4".to_string()
+}
+
 fn main() {
+    println!("cargo:rustc-env=APP_VERSION={}", read_native_version());
     println!("cargo:rerun-if-changed=assets/icon.ico");
     println!("cargo:rerun-if-changed=assets/app.rc");
 
