@@ -109,14 +109,36 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Build Android debug APK
+      - name: Decode optional release keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+            echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
+            echo "Using release keystore from GitHub Secrets"
+          else
+            echo "No ANDROID_KEYSTORE_BASE64 secret set; falling back to debug signing for release APK"
+          fi
+
+      - name: Build Android release APK (R8 shrunk)
         working-directory: ryandex-android
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
+          ./gradlew assembleRelease --no-daemon
+
+      - name: Remove temporary keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.keystore"
 
       - name: Prepare Android release asset
-        run: cp ryandex-android/app/build/outputs/apk/debug/app-debug.apk RYandexMusic-Android.apk
+        run: |
+          cp ryandex-android/app/build/outputs/apk/release/app-release.apk RYandexMusic-Android.apk
+          ls -lh RYandexMusic-Android.apk
 
       - name: Upload Android artifact
         uses: actions/upload-artifact@v4
