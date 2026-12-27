@@ -72,7 +72,7 @@ cargo build --release
 ## Авторы
 
 - **[@k4rtzzy](https://github.com/k4rtzzy)** — идея, тестирование, дизайн-направление и публикация
-- **Google Gemini (Antigravity)** — реверс-инжиниринг Electron-оболочки, архитектура и разработка на Rust
+- **Google Gemini ([Antigravity](https://github.com/google-antigravity))** — реверс-инжиниринг Electron-оболочки, архитектура и разработка на Rust
 
 ## Лицензия
 
