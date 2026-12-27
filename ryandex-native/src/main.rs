@@ -188,6 +188,7 @@ struct NativeApp {
     rx: Receiver<WorkerEvent>,
 }
 
+#[cfg(windows)]
 fn find_app_hwnd() -> isize {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
@@ -199,6 +200,12 @@ fn find_app_hwnd() -> isize {
     unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) as isize }
 }
 
+#[cfg(not(windows))]
+fn find_app_hwnd() -> isize {
+    0
+}
+
+#[cfg(windows)]
 fn show_app_window(hwnd: isize) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
@@ -213,6 +220,10 @@ fn show_app_window(hwnd: isize) {
     }
 }
 
+#[cfg(not(windows))]
+fn show_app_window(_hwnd: isize) {}
+
+#[cfg(windows)]
 fn hide_app_window(hwnd: isize) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
     if hwnd == 0 {
@@ -222,6 +233,9 @@ fn hide_app_window(hwnd: isize) {
         let _ = ShowWindow(hwnd as _, SW_HIDE);
     }
 }
+
+#[cfg(not(windows))]
+fn hide_app_window(_hwnd: isize) {}
 
 impl NativeApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
@@ -351,6 +365,7 @@ impl NativeApp {
             return;
         }
         let hwnd = find_app_hwnd();
+        #[cfg(windows)]
         if hwnd == 0 {
             return;
         }
@@ -1055,17 +1070,36 @@ impl NativeApp {
         }
     }
 
-    fn toggle_window_visibility(&mut self, _ctx: &egui::Context) {
-        let hwnd = find_app_hwnd();
+    #[cfg_attr(windows, allow(unused_variables))]
+    fn toggle_window_visibility(&mut self, ctx: &egui::Context) {
         self.window_hidden = !self.window_hidden;
-        if self.window_hidden {
-            hide_app_window(hwnd);
-        } else {
-            show_app_window(hwnd);
+        #[cfg(windows)]
+        {
+            let hwnd = find_app_hwnd();
+            if self.window_hidden {
+                hide_app_window(hwnd);
+            } else {
+                show_app_window(hwnd);
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            if self.window_hidden {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            } else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
         }
     }
 
     fn poll_events(&mut self, ctx: &egui::Context) {
+        #[cfg(target_os = "linux")]
+        if self.tray.is_some() {
+            while gtk::events_pending() {
+                gtk::main_iteration_do(false);
+            }
+        }
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
                 WorkerEvent::AuthOk { client, account } => {
@@ -1339,7 +1373,13 @@ impl NativeApp {
             } = ev
             {
                 self.window_hidden = false;
+                #[cfg(windows)]
                 show_app_window(find_app_hwnd());
+                #[cfg(not(windows))]
+                {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
             }
         }
 
@@ -4172,28 +4212,40 @@ fn format_duration(d: Duration) -> String {
 }
 
 fn install_fonts(ctx: &egui::Context) {
-    let candidates = [
+    #[cfg(windows)]
+    let candidates: &[&str] = &[
         r"C:\Windows\Fonts\segoeui.ttf",
         r"C:\Windows\Fonts\arial.ttf",
         r"C:\Windows\Fonts\tahoma.ttf",
+    ];
+    #[cfg(not(windows))]
+    let candidates: &[&str] = &[
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
+        "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
     ];
     for path in candidates {
         if let Ok(bytes) = std::fs::read(path) {
             let mut fonts = egui::FontDefinitions::default();
             fonts.font_data.insert(
-                "win_ui".to_owned(),
+                "sys_ui".to_owned(),
                 egui::FontData::from_owned(bytes).into(),
             );
             fonts
                 .families
                 .entry(egui::FontFamily::Proportional)
                 .or_default()
-                .insert(0, "win_ui".to_owned());
+                .insert(0, "sys_ui".to_owned());
             fonts
                 .families
                 .entry(egui::FontFamily::Monospace)
                 .or_default()
-                .push("win_ui".to_owned());
+                .push("sys_ui".to_owned());
             ctx.set_fonts(fonts);
             return;
         }
@@ -4222,6 +4274,7 @@ fn load_window_icon() -> Option<egui::IconData> {
     })
 }
 
+#[cfg(windows)]
 fn kill_other_instances() {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -4271,6 +4324,51 @@ fn kill_other_instances() {
         let _ = CloseHandle(snap);
     }
 }
+
+#[cfg(target_os = "linux")]
+fn kill_other_instances() {
+    let current_pid = std::process::id();
+    let current_exe_name = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()))
+        .unwrap_or_default();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(pid_str) = file_name.to_str() else {
+            continue;
+        };
+        let Ok(pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        if pid == current_pid {
+            continue;
+        }
+        let comm = std::fs::read_to_string(entry.path().join("comm"))
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let exe_name = std::fs::read_link(entry.path().join("exe"))
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()))
+            .unwrap_or_default();
+        let matches = |n: &str| {
+            !n.is_empty()
+                && (n == "ryandexmusic"
+                    || n == "ryandex-native"
+                    || (!current_exe_name.is_empty() && n == current_exe_name))
+        };
+        if matches(&comm) || matches(&exe_name) {
+            let _ = std::process::Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .status();
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn kill_other_instances() {}
 
 fn main() -> eframe::Result<()> {
     kill_other_instances();

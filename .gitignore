@@ -7,6 +7,9 @@ Cargo.lock.bak
 *.exe
 *.dll
 *.pdb
+*.deb
+*.tar.gz
+dist/
 
 # Local user data, configs & secrets
 config.json

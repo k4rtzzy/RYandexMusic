@@ -22,6 +22,10 @@ pub struct TrayController {
 
 impl TrayController {
     pub fn new() -> Result<Self, String> {
+        #[cfg(target_os = "linux")]
+        if gtk::init().is_err() {
+            return Err("Не удалось инициализировать GTK для системного трея".to_string());
+        }
         let icon = build_icon();
         let toggle_item = MenuItem::new("Показать / Скрыть", true, None);
         let play_pause_item = MenuItem::new("Воспроизвести / Пауза", true, None);

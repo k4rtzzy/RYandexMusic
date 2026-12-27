@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=RYandexMusic
+GenericName=Music Player
+Comment=Lightweight native Rust client for Yandex Music
+Exec=ryandexmusic
+Icon=ryandexmusic
+Terminal=false
+Categories=AudioVideo;Audio;Music;Player;
+StartupWMClass=RYandexMusic
+Keywords=yandex;music;audio;player;яндекс;музыка;

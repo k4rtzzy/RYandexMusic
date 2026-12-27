@@ -12,9 +12,15 @@ pub struct TrackCache {
 
 impl TrackCache {
     pub fn default_location() -> Self {
+        #[cfg(windows)]
         let base = std::env::var_os("LOCALAPPDATA")
             .or_else(|| std::env::var_os("APPDATA"))
             .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        #[cfg(not(windows))]
+        let base = std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
             .unwrap_or_else(|| PathBuf::from("."));
         Self {
             dir: base.join("ryandex-native").join("cache"),

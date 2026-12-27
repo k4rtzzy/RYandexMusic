@@ -1,8 +1,14 @@
+#[cfg(windows)]
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+#[cfg(windows)]
+type IpcStream = std::fs::File;
+#[cfg(unix)]
+type IpcStream = std::os::unix::net::UnixStream;
 
 // Public Discord Application ID (replace with your own if you want custom assets)
 const DISCORD_CLIENT_ID: &str = "1163549400073355295";
@@ -20,7 +26,8 @@ pub enum DiscordCommand {
     Clear,
 }
 
-/// Lightweight zero-dependency Discord Rich Presence client over Windows Named Pipes.
+/// Lightweight zero-dependency Discord Rich Presence client.
+/// Uses Named Pipes on Windows and Unix Domain Sockets on Linux/macOS.
 /// Fails silently when Discord is not running.
 pub struct DiscordRpc {
     tx: Sender<DiscordCommand>,
@@ -30,7 +37,7 @@ impl DiscordRpc {
     pub fn spawn() -> Self {
         let (tx, rx) = mpsc::channel::<DiscordCommand>();
         thread::spawn(move || {
-            let mut pipe: Option<std::fs::File> = None;
+            let mut pipe: Option<IpcStream> = None;
             while let Ok(cmd) = rx.recv() {
                 if pipe.is_none() {
                     pipe = connect_discord_pipe();
@@ -140,7 +147,8 @@ impl DiscordRpc {
     }
 }
 
-fn connect_discord_pipe() -> Option<std::fs::File> {
+#[cfg(windows)]
+fn connect_discord_pipe() -> Option<IpcStream> {
     for i in 0..10 {
         let path = format!(r"\\.\pipe\discord-ipc-{i}");
         if let Ok(f) = OpenOptions::new().read(true).write(true).open(&path) {
@@ -150,7 +158,40 @@ fn connect_discord_pipe() -> Option<std::fs::File> {
     None
 }
 
-fn send_frame(file: &mut std::fs::File, opcode: u32, json: &str) -> std::io::Result<()> {
+#[cfg(unix)]
+fn connect_discord_pipe() -> Option<IpcStream> {
+    let mut dirs = Vec::new();
+    for var in ["XDG_RUNTIME_DIR", "TMPDIR", "TMP", "TEMP"] {
+        if let Ok(val) = std::env::var(var) {
+            if !val.is_empty() {
+                dirs.push(val);
+            }
+        }
+    }
+    dirs.push("/tmp".to_string());
+
+    for base in &dirs {
+        for sub in [
+            "",
+            "/app/com.discordapp.Discord",
+            "/snap.discord",
+            "/discord-ptb",
+            "/discord-canary",
+        ] {
+            for i in 0..10 {
+                let path = format!("{base}{sub}/discord-ipc-{i}");
+                if let Ok(stream) = std::os::unix::net::UnixStream::connect(&path) {
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
+                    return Some(stream);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn send_frame(file: &mut IpcStream, opcode: u32, json: &str) -> std::io::Result<()> {
     let bytes = json.as_bytes();
     let mut header = [0u8; 8];
     header[0..4].copy_from_slice(&opcode.to_le_bytes());
